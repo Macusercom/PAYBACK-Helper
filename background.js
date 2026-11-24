@@ -2,44 +2,83 @@
 // PAYBACK Helper – Background Service Worker
 // ============================================================
 
-// Load shared domain map (defines PAYBACK_DOMAIN_LOOKUP + normalizeName)
+// Load shared domain map (PAYBACK_DOMAIN_LOOKUP, normalizeName, matchShop, isActivatableNow)
 importScripts('domain-map.js');
 
-// ---- Refresh logic ----
+// ---- Constants ----
 
-const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
-// Tab IDs opened for background refresh – close them once data arrives.
-// Persisted to session storage so they survive service worker restarts.
+const STALE_MS = 24 * 60 * 60 * 1000;          // data is considered stale after 24h
+const AUTO_REFRESH_RETRY_MS = 60 * 60 * 1000;  // automatic refresh at most once per hour
+const REFRESH_COOLDOWN_MS = 60 * 1000;         // guard against double refreshes (manual ones too)
+const RECENT_ACTIVATION_MS = 30 * 60 * 1000;   // protect freshly activated coupons from stale page data
+
+const URL_ALLE_SHOPS  = 'https://www.payback.at/online-punkten/alle-shops';
+const URL_OVERVIEW    = 'https://www.payback.at/online-punkten';
+const URL_COUPONS     = 'https://www.payback.at/coupons';
+// #pb-activate marks the activation tab for content-payback.js
+const URL_ACTIVATION  = 'https://www.payback.at/coupons#pb-activate';
+
+const ALARM_COUPONS = 'refresh-coupons';
+const ALARM_CLEANUP_PREFIX = 'cleanup-tab-';
+const ALARM_ACTIVATION_PREFIX = 'activation-tab-';
+
+// ---- Worker state ----
+// Mirrored to chrome.storage.session so it survives a service worker restart
+// (MV3 terminates the worker after ~30s of inactivity).
+
+// Tabs opened for the data refresh – closed as soon as their data arrives.
 let refreshTabIds = new Set();
-// Tab IDs opened speziell für Hintergrund-Aktivierung – NICHT schließen bis
-// PENDING_ACTIVATIONS_DONE empfangen, damit async fetch() Requests abgeschlossen werden.
+// Tabs opened for background activation – stay open until
+// PENDING_ACTIVATIONS_DONE so the fetch() requests can finish.
 let activationTabIds = new Set();
-// Prevent multiple simultaneous refreshes (cooldown: 60 seconds)
-// Persisted via chrome.storage.session so it survives restarts.
 let _lastRefreshTime = 0;
 
-// Restore in-memory state from session storage on worker wake-up
 async function restoreWorkerState() {
   try {
-    const data = await chrome.storage.session.get(['refreshTabIds', 'lastRefreshTime']);
-    if (Array.isArray(data.refreshTabIds)) refreshTabIds = new Set(data.refreshTabIds);
-    if (data.lastRefreshTime) _lastRefreshTime = data.lastRefreshTime;
+    const data = await chrome.storage.session.get(['refreshTabIds', 'activationTabIds', 'lastRefreshTime']);
+    // Merge instead of replace: onInstalled may already have registered tabs
+    (data.refreshTabIds || []).forEach(id => refreshTabIds.add(id));
+    (data.activationTabIds || []).forEach(id => activationTabIds.add(id));
+    if (data.lastRefreshTime) _lastRefreshTime = Math.max(_lastRefreshTime, data.lastRefreshTime);
   } catch {}
+  // Browser restart / aborted activation: reset a stuck flag
+  if (activationTabIds.size === 0) {
+    chrome.storage.local.set({ activationRunning: false }).catch(() => {});
+  }
 }
-function persistRefreshTabs() {
-  chrome.storage.session.set({ refreshTabIds: [...refreshTabIds] }).catch(() => {});
+function persistTabSets() {
+  chrome.storage.session.set({
+    refreshTabIds: [...refreshTabIds],
+    activationTabIds: [...activationTabIds],
+  }).catch(() => {});
 }
 function persistRefreshTime() {
   chrome.storage.session.set({ lastRefreshTime: _lastRefreshTime }).catch(() => {});
 }
-restoreWorkerState();
+const stateReady = restoreWorkerState();
 
-// First install: load shops + coupons silently in background
+// ---- Serialized storage updates ----
+// All read-modify-write accesses (coupons, shops, pendingActivations) run one
+// after another. Otherwise two handlers read the same old state and the second
+// write overwrites the first (e.g. SHOPS_DATA vs. PARTNER_SHOPS_DATA, which
+// arrive almost simultaneously from two refresh tabs).
+let _writeChain = Promise.resolve();
+function serialized(task) {
+  const p = _writeChain
+    .then(task)
+    .catch(e => console.log('[PAYBACK] Storage-Update fehlgeschlagen:', e?.message || e));
+  _writeChain = p;
+  return p;
+}
+
+// ---- Install / Update ----
+
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === 'install') {
+    // First install: load shops + coupons silently in the background
     refreshInBackground();
   } else if (reason === 'update') {
-    // Alte Checkbox (autoActivateCoupons: true/false) → Auswahl autoActivateMode
+    // Old checkbox (autoActivateCoupons: true/false) → autoActivateMode select
     chrome.storage.local.get(['autoActivateCoupons', 'autoActivateMode'], data => {
       if (data.autoActivateCoupons === undefined) return;
       chrome.storage.local.remove('autoActivateCoupons');
@@ -50,136 +89,153 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
   }
 });
 
-const ALARM_COUPONS = 'refresh-coupons';
-const ALARM_CLEANUP_PREFIX = 'cleanup-tab-';
-const ALARM_ACTIVATION_PREFIX = 'activation-tab-';
+// ---- Refresh logic ----
 
-function refreshInBackground() {
+// Opens payback.at pages in the background; content-payback.js extracts the data.
+// Returns false if the cooldown applies.
+function refreshInBackground({ shops = true, coupons = true } = {}) {
   const now = Date.now();
-  if (now - _lastRefreshTime < 60000) {
+  if (now - _lastRefreshTime < REFRESH_COOLDOWN_MS) {
     console.log('[PAYBACK] Refresh übersprungen – letzter Refresh vor', Math.round((now - _lastRefreshTime) / 1000), 's');
-    return;
+    return false;
   }
   _lastRefreshTime = now;
   persistRefreshTime();
-  console.log('[PAYBACK] Background-Refresh gestartet');
+  console.log('[PAYBACK] Background-Refresh gestartet', { shops, coupons });
 
-  // Shops (no login required) – open both pages:
-  // alle-shops = vollständige Liste mit partnerShortName im data-tracking
-  // online-punkten = Übersichtsseite enthält auch /partner/-Shops wie Otto
-  openRefreshTab('https://www.payback.at/online-punkten/alle-shops');
-  openRefreshTab('https://www.payback.at/online-punkten');
-
-  // Coupons – staggered via alarm (setTimeout is unreliable in MV3 service workers)
-  chrome.alarms.create(ALARM_COUPONS, { delayInMinutes: 0.033 }); // ~2 seconds
+  if (shops) {
+    // alle-shops = full list with partnerShortName in data-tracking
+    // online-punkten = overview page also contains /partner/ shops like Otto
+    openRefreshTab(URL_ALLE_SHOPS);
+    openRefreshTab(URL_OVERVIEW);
+  }
+  if (coupons) {
+    if (shops) {
+      // Staggered via alarm (setTimeout is unreliable in MV3 service workers)
+      chrome.alarms.create(ALARM_COUPONS, { delayInMinutes: 0.033 }); // ~2 seconds
+    } else {
+      openRefreshTab(URL_COUPONS);
+    }
+  }
+  return true;
 }
 
 function openRefreshTab(url) {
   chrome.tabs.create({ url, active: false }, tab => {
     if (tab?.id) {
       refreshTabIds.add(tab.id);
-      persistRefreshTabs();
-      // Fallback close via alarm (setTimeout unreliable in MV3)
+      persistTabSets();
+      // Fallback close via alarm in case the page doesn't send any data
       chrome.alarms.create(`${ALARM_CLEANUP_PREFIX}${tab.id}`, { delayInMinutes: 0.5 }); // 30s
     }
   });
 }
 
-// Handle alarms
-chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === ALARM_COUPONS) {
-    openRefreshTab('https://www.payback.at/coupons');
-  } else if (alarm.name.startsWith(ALARM_CLEANUP_PREFIX)) {
-    const tabId = parseInt(alarm.name.slice(ALARM_CLEANUP_PREFIX.length), 10);
-    if (tabId) closeRefreshTab(tabId);
-  } else if (alarm.name.startsWith(ALARM_ACTIVATION_PREFIX)) {
-    // Fallback: Aktivierungs-Tab nach 2 Minuten zwangsweise schließen
-    const tabId = parseInt(alarm.name.slice(ALARM_ACTIVATION_PREFIX.length), 10);
-    if (tabId) {
-      activationTabIds.delete(tabId);
-      chrome.tabs.remove(tabId).catch(() => {});
-    }
-  }
-});
-
 function closeRefreshTab(tabId) {
   if (!refreshTabIds.has(tabId)) return;
   refreshTabIds.delete(tabId);
-  persistRefreshTabs();
+  persistTabSets();
   chrome.alarms.clear(`${ALARM_CLEANUP_PREFIX}${tabId}`);
   chrome.tabs.remove(tabId).catch(() => {});
 }
 
-// Close a tab if it was opened in the background (not active/focused).
-// Works for tabs opened by refreshInBackground() AND by the popup's refresh button.
+// Only closes tabs the extension opened itself for the refresh.
+// Previously every inactive payback.at tab was closed – including the user's
+// own tabs (session restore, Cmd+click).
 function autoCloseTab(tab) {
-  if (!tab?.id) return;
-  // Aktivierungs-Tabs NICHT früh schließen – warten auf PENDING_ACTIVATIONS_DONE
-  if (activationTabIds.has(tab.id)) return;
-  // If tracked by refreshInBackground, use that path
-  if (refreshTabIds.has(tab.id)) {
-    closeRefreshTab(tab.id);
-    return;
-  }
-  // Otherwise, close if the tab is not active (i.e. opened in background for refresh)
-  if (!tab.active) {
-    chrome.tabs.remove(tab.id).catch(() => {});
-  }
+  if (tab?.id && refreshTabIds.has(tab.id)) closeRefreshTab(tab.id);
 }
 
-// ---- Smart auto-refresh on partner site visit ----
-// Instead of a blind 24h alarm, refresh when the user visits a partner
-// website and data is older than 24h. This also catches new shops.
-
+// Checked on every page load (http/https) – not only on known partner
+// sites, otherwise new partners would never make it into the shop list.
 async function refreshIfStale() {
-  const { shopsLastFetch, couponsLastFetch } =
-    await chrome.storage.local.get(['shopsLastFetch', 'couponsLastFetch']);
+  const { shopsLastFetch, couponsLastFetch, lastAutoRefresh = 0 } =
+    await chrome.storage.local.get(['shopsLastFetch', 'couponsLastFetch', 'lastAutoRefresh']);
   const now = Date.now();
   const shopsStale   = !shopsLastFetch   || (now - shopsLastFetch)   > STALE_MS;
   const couponsStale = !couponsLastFetch || (now - couponsLastFetch) > STALE_MS;
-  if (shopsStale || couponsStale) {
-    refreshInBackground();
+  if (!shopsStale && !couponsStale) return;
+  // When logged out, couponsLastFetch is never updated – without this guard
+  // every page load would open background tabs again.
+  if (now - lastAutoRefresh < AUTO_REFRESH_RETRY_MS) return;
+  if (refreshInBackground({ shops: shopsStale, coupons: couponsStale })) {
+    await chrome.storage.local.set({ lastAutoRefresh: now });
   }
 }
 
-// ---- Badge updates on tab navigation ----
+// ---- Alarms ----
+
+chrome.alarms.onAlarm.addListener(async alarm => {
+  await stateReady;
+  if (alarm.name === ALARM_COUPONS) {
+    openRefreshTab(URL_COUPONS);
+  } else if (alarm.name.startsWith(ALARM_CLEANUP_PREFIX)) {
+    const tabId = parseInt(alarm.name.slice(ALARM_CLEANUP_PREFIX.length), 10);
+    if (tabId) closeRefreshTab(tabId);
+  } else if (alarm.name.startsWith(ALARM_ACTIVATION_PREFIX)) {
+    // Fallback: force-close the activation tab after 2 minutes
+    const tabId = parseInt(alarm.name.slice(ALARM_ACTIVATION_PREFIX.length), 10);
+    if (tabId) finishActivationTab(tabId);
+  }
+});
+
+// Remove tabs closed by the user (or the fallback) from tracking
+chrome.tabs.onRemoved.addListener(async tabId => {
+  await stateReady;
+  if (refreshTabIds.delete(tabId)) {
+    chrome.alarms.clear(`${ALARM_CLEANUP_PREFIX}${tabId}`);
+    persistTabSets();
+  }
+  if (activationTabIds.has(tabId)) finishActivationTab(tabId);
+});
+
+// ---- Badge updates on navigation ----
+
+function isHttpUrl(url) {
+  return /^https?:\/\//i.test(url || '');
+}
+function isPaybackUrl(url) {
+  try { return /(^|\.)payback\.at$/i.test(new URL(url).hostname); } catch { return false; }
+}
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status !== 'complete' || !tab.url) return;
+  await stateReady;
+  if (isHttpUrl(tab.url) && !isPaybackUrl(tab.url)) refreshIfStale();
   await updateBadge(tabId, tab.url);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  await stateReady;
   try {
     const tab = await chrome.tabs.get(tabId);
     if (tab.url) await updateBadge(tabId, tab.url);
   } catch {}
 });
 
+function refreshActiveBadge() {
+  chrome.tabs.query({ active: true, lastFocusedWindow: true }, tabs => {
+    if (tabs?.[0]?.url) updateBadge(tabs[0].id, tabs[0].url);
+  });
+}
+
 async function updateBadge(tabId, url) {
   const match = await findMatch(url);
   if (!match) {
-    chrome.action.setBadgeText({ text: '', tabId });
+    chrome.action.setBadgeText({ text: '', tabId }).catch(() => {});
     return;
   }
 
-  // Partner site detected → trigger auto-refresh if data is stale
-  refreshIfStale();
   autoActivate(match.coupons, 'site');
 
-  const hasUnactivatedCoupon = match.coupons.some(c => !c.activated);
-  const hasCoupon = match.coupons.length > 0;
-
-  if (hasUnactivatedCoupon) {
-    chrome.action.setBadgeText({ text: '°P', tabId });
-    chrome.action.setBadgeBackgroundColor({ color: '#E87722', tabId }); // Orange = activate!
-  } else if (hasCoupon) {
-    chrome.action.setBadgeText({ text: '°P', tabId });
-    chrome.action.setBadgeBackgroundColor({ color: '#2E7D32', tabId }); // Green = already active
-  } else {
-    chrome.action.setBadgeText({ text: '°P', tabId });
-    chrome.action.setBadgeBackgroundColor({ color: '#0046AA', tabId }); // Blue = shop only
-  }
+  // Same color logic as the overlay (content-notify.js)
+  const hasUnactivated = match.coupons.some(c => !c.activated && !c.comingSoon);
+  const hasActivated   = match.coupons.some(c => c.activated);
+  const color = hasUnactivated ? '#E87722' // orange = activate!
+              : hasActivated   ? '#2E7D32' // green = already active
+              :                  '#0046AA'; // blue = shop only / coming soon
+  chrome.action.setBadgeText({ text: '°P', tabId }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ color, tabId }).catch(() => {});
 }
 
 // ---- Match URL against stored shops ----
@@ -197,84 +253,80 @@ async function findMatch(url) {
   return { shop, coupons: matchingCoupons };
 }
 
-function matchShop(hostname, shops) {
-  const cleanHost = hostname.replace(/^www\./, '');
+// ---- Background eCoupon activation ----
 
-  // 1. Direct domain lookup via PAYBACK_DOMAIN_LOOKUP (most accurate)
-  const normalizedFromMap = PAYBACK_DOMAIN_LOOKUP[cleanHost];
-  if (normalizedFromMap) {
-    const shop = shops.find(s => normalizeName(s.name) === normalizedFromMap);
-    if (shop) return shop;
-  }
+// Opens a background tab on /coupons#pb-activate. content-payback.js activates
+// all pendingActivations there and reports the result in ONE message
+// (PENDING_ACTIVATIONS_DONE) – so the coupon cache is written only once and the
+// overlay on the shop site is updated only once.
+function activateInBackground(coupons) {
+  if (!Array.isArray(coupons) || coupons.length === 0) return Promise.resolve();
+  return serialized(async () => {
+    // Merge with activations not yet picked up instead of overwriting them
+    const { pendingActivations = [] } = await chrome.storage.local.get(['pendingActivations']);
+    const byId = new Map(pendingActivations.map(c => [String(c.couponId), c]));
+    coupons.forEach(c => byId.set(String(c.couponId), c));
+    await chrome.storage.local.set({ pendingActivations: [...byId.values()], activationRunning: true });
 
-  // 2. Check subdomain variants (e.g. at.ecco.com)
-  for (const [domain, normedName] of Object.entries(PAYBACK_DOMAIN_LOOKUP)) {
-    if (cleanHost === domain || cleanHost.endsWith('.' + domain)) {
-      const shop = shops.find(s => normalizeName(s.name) === normedName);
-      if (shop) return shop;
+    const tab = await chrome.tabs.create({ url: URL_ACTIVATION, active: false });
+    if (tab?.id) {
+      activationTabIds.add(tab.id);
+      persistTabSets();
+      // 2-minute fallback in case PENDING_ACTIVATIONS_DONE never arrives
+      chrome.alarms.create(`${ALARM_ACTIVATION_PREFIX}${tab.id}`, { delayInMinutes: 2 });
     }
-  }
-
-  // 3. Fallback: slug-based matching (catches shops not in domain map)
-  const hostParts = cleanHost.split('.');
-  for (const shop of shops) {
-    const slug = shop.slug.toLowerCase();
-    if (hostParts.some(part => part === slug)) return shop;
-    if (cleanHost.startsWith(slug + '.') || cleanHost === slug) return shop;
-    // Normalized name match (e.g. "ABOUT YOU" → "aboutyou" matches "aboutyou.de")
-    const normedName = normalizeName(shop.name);
-    if (normedName.length > 3 && hostParts.some(p => normalizeName(p) === normedName)) return shop;
-    const normedSlug = normalizeName(slug);
-    if (normedSlug.length > 3 && hostParts.some(p => normalizeName(p) === normedSlug)) return shop;
-  }
-  return null;
+    console.log(`[PAYBACK] ${coupons.length} Coupon(s) zur Hintergrund-Aktivierung vorgemerkt`);
+  });
 }
 
-// ---- eCoupon-Aktivierung im Hintergrund ----
-
-// Alle angegebenen Coupons im Hintergrund aktivieren.
-// WICHTIG: Tab wird NICHT in refreshTabIds eingetragen und autoCloseTab() überspringt ihn.
-// Er bleibt offen bis PENDING_ACTIVATIONS_DONE empfangen wird (oder 2min Fallback-Alarm).
-// Resolved erst, wenn der Tab in activationTabIds steht.
-async function activateInBackground(coupons) {
-  if (coupons.length === 0) return;
-  await chrome.storage.local.set({ pendingActivations: coupons });
-  const tab = await chrome.tabs.create({ url: 'https://www.payback.at/coupons', active: false });
-  if (tab?.id) {
-    activationTabIds.add(tab.id);
-    // 2-Minuten Fallback falls PENDING_ACTIVATIONS_DONE nie ankommt
-    chrome.alarms.create(`${ALARM_ACTIVATION_PREFIX}${tab.id}`, { delayInMinutes: 2 });
+function finishActivationTab(tabId) {
+  const wasTracked = activationTabIds.delete(tabId);
+  if (wasTracked) persistTabSets();
+  chrome.alarms.clear(`${ALARM_ACTIVATION_PREFIX}${tabId}`);
+  chrome.tabs.remove(tabId).catch(() => {});
+  if (activationTabIds.size === 0) {
+    chrome.storage.local.set({ activationRunning: false }).catch(() => {});
   }
-  console.log(`[PAYBACK] ${coupons.length} Coupon(s) zur Hintergrund-Aktivierung vorgemerkt`);
 }
 
-// Option "eCoupons automatisch aktivieren" (Popup-Auswahl, Storage-Key autoActivateMode):
-//   'off'  – nie (default: aktiviert eCoupons im PAYBACK-Konto ohne Rückfrage)
-//   'site' – beim Besuch einer Partner-Website nur die eCoupons dieses Shops
-//            (Trigger: updateBadge, also bei jedem Seitenaufruf und Tab-Wechsel)
-//   'all'  – nach jedem frischen Coupon-Abruf alle aktivierbaren eCoupons
-//            (Trigger: COUPONS_DATA; Aktivierungs-Tabs lösen das nie aus,
-//            ihr COUPONS_DATA wird vorher verworfen)
+// Marks coupons as activated – a single storage write for all IDs.
+function markActivated(ids) {
+  const idSet = new Set(ids.map(String));
+  if (idSet.size === 0) return Promise.resolve();
+  return serialized(async () => {
+    const { coupons = [] } = await chrome.storage.local.get(['coupons']);
+    const now = Date.now();
+    let changed = 0;
+    const updated = coupons.map(c => {
+      if (idSet.has(String(c.couponID)) && !c.activated) {
+        changed++;
+        return { ...c, activated: true, activatable: false, activatedAt: now };
+      }
+      return c;
+    });
+    if (changed === 0) return;
+    await chrome.storage.local.set({ coupons: updated });
+    console.log(`[PAYBACK] ${changed} Coupon(s) als aktiviert markiert`);
+    refreshActiveBadge();
+  });
+}
+
+// Option "eCoupons automatisch aktivieren" (popup select, storage key autoActivateMode):
+//   'off'  – never (default: it activates eCoupons in the PAYBACK account without asking)
+//   'site' – when visiting a partner website, only that shop's eCoupons
+//            (trigger: updateBadge, i.e. on every page load and tab switch)
+//   'all'  – after every fresh coupon fetch, all activatable eCoupons
+//            (trigger: COUPONS_DATA; activation tabs don't send COUPONS_DATA)
 //
-// Jeder Coupon wird pro Browser-Sitzung nur einmal automatisch versucht.
-// Ohne diese Sperre öffnete ein fehlschlagender Coupon (bleibt im Storage
-// inaktiv) im 'site'-Modus bei jedem Tab-Wechsel einen neuen Hintergrund-Tab.
+// Each coupon is attempted automatically only once per browser session.
+// Without this guard, a failing coupon (stays inactive in storage) opened a
+// new background tab on every tab switch in 'site' mode.
 let _autoActivateBusy = false;
 
-function isActivatableNow(c) {
-  // Live statt c.activatable: der Cache kann älter sein als validFrom/validTo
-  if (c.activated) return false;
-  const now = Date.now();
-  if (c.validFrom && new Date(c.validFrom).getTime() > now) return false;
-  if (c.validTo   && new Date(c.validTo).getTime()   < now) return false;
-  return true;
-}
-
 async function autoActivate(coupons, mode) {
-  // Synchron vor dem ersten await prüfen: updateBadge feuert oft mehrfach kurz
-  // hintereinander (onUpdated + onActivated, Session-Restore mit vielen Tabs).
-  // Eine zweite Aktivierung würde pendingActivations der ersten überschreiben –
-  // übersprungene Coupons kommen beim nächsten Trigger dran.
+  // Check synchronously before the first await: updateBadge often fires several
+  // times in quick succession (onUpdated + onActivated, session restore with
+  // many tabs). Skipped coupons are handled on the next trigger.
   if (_autoActivateBusy || activationTabIds.size > 0) return;
   _autoActivateBusy = true;
   try {
@@ -298,141 +350,152 @@ async function autoActivate(coupons, mode) {
   }
 }
 
-// Neue Auswahl sofort anwenden statt erst beim nächsten Trigger
-chrome.storage.onChanged.addListener((changes, area) => {
+// Apply a new selection immediately instead of waiting for the next trigger
+chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local' || !changes.autoActivateMode) return;
+  await stateReady;
   const mode = changes.autoActivateMode.newValue;
   if (mode === 'all') {
-    // Frische Coupon-Seite laden, deren COUPONS_DATA löst die Aktivierung aus
-    openRefreshTab('https://www.payback.at/coupons');
+    // Load a fresh coupon page; its COUPONS_DATA triggers the activation
+    openRefreshTab(URL_COUPONS);
   } else if (mode === 'site') {
-    chrome.tabs.query({ active: true, currentWindow: true }, async tabs => {
-      if (tabs[0]?.url) await updateBadge(tabs[0].id, tabs[0].url);
-    });
+    refreshActiveBadge();
   }
 });
 
 // ---- Messages from content scripts + popup ----
 
-chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (msg.type === 'SHOPS_DATA') {
-    // Beim Speichern der alle-shops Daten: bestehende Partner-Shops (isPartnerPage: true)
-    // erhalten, die nicht in der neuen Liste enthalten sind (z.B. Otto von /partner/).
-    chrome.storage.local.get(['shops'], ({ shops: existing = [] }) => {
-      const newPartners = new Set(msg.data.map(s => s.partnerShortName));
-      const preserved = existing.filter(s => s.isPartnerPage && !newPartners.has(s.partnerShortName));
-      const merged = [...msg.data, ...preserved];
-      chrome.storage.local.set({ shops: merged, shopsLastFetch: Date.now() });
-      console.log(`[PAYBACK] ${msg.data.length} Shops gespeichert` + (preserved.length ? `, ${preserved.length} Partner-Shop(s) erhalten` : ''));
-    });
-    if (sender.tab?.id) autoCloseTab(sender.tab);
-
-  } else if (msg.type === 'OPEN_SHOP_URL') {
-    if (msg.url) {
-      chrome.tabs.create({ url: msg.url }, () => {
-        if (sender.tab?.id) {
-          // Use alarm instead of setTimeout (setTimeout unreliable in MV3 service workers)
-          const tabId = sender.tab.id;
-          chrome.alarms.create(`${ALARM_CLEANUP_PREFIX}${tabId}`, { delayInMinutes: 0.025 }); // ~1.5s
-          refreshTabIds.add(tabId);
-          persistRefreshTabs();
-        }
-      });
-    }
-
-  } else if (msg.type === 'COUPONS_DATA') {
-    // Aktivierungs-Tabs ignorieren: die extrahierten Daten sind stale (DOM zeigt
-    // aktivierte Coupons noch als inaktiv). COUPON_ACTIVATED Nachrichten übernehmen
-    // die Aktualisierung. So wird auch kein unnötiger Popup-Reload ausgelöst.
-    if (activationTabIds.has(sender.tab?.id)) return;
-
-    // Not logged in: keep cached coupons (still useful for display) but
-    // always mark as logged out so popup/overlay show a login warning.
-    if (!msg.loggedIn) {
-      chrome.storage.local.set({ couponsLoggedIn: false });
-      if (sender.tab?.id) autoCloseTab(sender.tab);
-      return;
-    }
-
-    // Merge: keep coupons for partners not present in the new data.
-    // This prevents a filtered page (e.g. only Gurkerl visible) from
-    // wiping out all other partners' coupons.
-    chrome.storage.local.get(['coupons'], ({ coupons: existing = [] }) => {
-      const newPartners = new Set(msg.data.map(c => c.partnerShortName));
-      const now = Date.now();
-      const merged = [
-        ...existing.filter(c => !newPartners.has(c.partnerShortName)),
-        ...msg.data,
-      ].filter(c => {
-        // Remove expired coupons (validTo is in the past)
-        if (!c.validTo) return true;
-        try { return new Date(c.validTo).getTime() > now; } catch { return true; }
-      });
-      chrome.storage.local.set({
-        coupons: merged,
-        couponsLastFetch: Date.now(),
-        couponsLoggedIn: true,
-      });
-      console.log(`[PAYBACK] ${msg.data.length} Coupons aktualisiert, ${merged.length} gesamt (abgelaufen entfernt)`);
-      // Refresh badge after storage is written
-      chrome.tabs.query({ active: true, currentWindow: true }, async tabs => {
-        if (tabs[0]?.url) await updateBadge(tabs[0].id, tabs[0].url);
-      });
-    });
-    // Frische Seitendaten statt merged: der Cache enthält Coupons anderer Partner evtl. veraltet
-    autoActivate(msg.data, 'all');
-    if (sender.tab?.id) autoCloseTab(sender.tab);
-
-  } else if (msg.type === 'PARTNER_SHOPS_DATA') {
-    // Partner-Shops von /online-punkten Übersichtsseite (z.B. Otto)
-    // Werden nur hinzugefügt wenn noch kein Eintrag mit gleichem partnerShortName existiert.
-    chrome.storage.local.get(['shops'], ({ shops = [] }) => {
-      const existingPartners = new Set(shops.map(s => s.partnerShortName));
-      const newShops = msg.data.filter(s => !existingPartners.has(s.partnerShortName));
-      if (newShops.length > 0) {
-        chrome.storage.local.set({ shops: [...shops, ...newShops], shopsLastFetch: Date.now() });
-        console.log(`[PAYBACK] ${newShops.length} Partner-Shop(s) ergänzt (${newShops.map(s => s.name).join(', ')})`);
-        // Badge nach Storage-Update aktualisieren
-        chrome.tabs.query({ active: true, currentWindow: true }, async tabs => {
-          if (tabs[0]?.url) await updateBadge(tabs[0].id, tabs[0].url);
-        });
-      }
-    });
-    if (sender.tab?.id) autoCloseTab(sender.tab);
-
-  } else if (msg.type === 'ACTIVATE_ALL_COUPONS') {
-    activateInBackground(msg.coupons || []);
-
-  } else if (msg.type === 'PENDING_ACTIVATIONS_DONE') {
-    // Content-Script hat alle Aktivierungen abgeschlossen – Tab jetzt schließen
-    if (sender.tab?.id) {
-      const tabId = sender.tab.id;
-      activationTabIds.delete(tabId);
-      chrome.alarms.clear(`${ALARM_ACTIVATION_PREFIX}${tabId}`);
-      chrome.tabs.remove(tabId).catch(() => {});
-      console.log(`[PAYBACK] Aktivierungs-Tab ${tabId} geschlossen`);
-    }
-
-  } else if (msg.type === 'COUPON_ACTIVATED') {
-    // Intercepted activation XHR – mark the coupon as activated in storage.
-    chrome.storage.local.get(['coupons'], ({ coupons = [] }) => {
-      let changed = false;
-      const updated = coupons.map(c => {
-        if (String(c.couponID) === String(msg.couponId) && !c.activated) {
-          changed = true;
-          return { ...c, activated: true, activatable: false };
-        }
-        return c;
-      });
-      if (changed) {
-        chrome.storage.local.set({ coupons: updated });
-        console.log(`[PAYBACK] Coupon ${msg.couponId} als aktiviert markiert`);
-        chrome.tabs.query({ active: true, currentWindow: true }, async tabs => {
-          if (tabs[0]?.url) await updateBadge(tabs[0].id, tabs[0].url);
-        });
-      }
-    });
-
-  }
-  return false;
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Only handle messages once the tab sets are restored – otherwise refresh /
+  // activation tabs would not be recognized right after a worker restart.
+  stateReady.then(() => handleMessage(msg, sender, sendResponse));
+  return msg?.type === 'REFRESH_NOW'; // only this message responds asynchronously
 });
+
+function handleMessage(msg, sender, sendResponse) {
+  const tab = sender.tab;
+
+  switch (msg?.type) {
+    case 'SHOPS_DATA': {
+      const fresh = Array.isArray(msg.data) ? msg.data : [];
+      autoCloseTab(tab);
+      // Don't store an empty list (maintenance page, layout change) – it would
+      // delete all shops. shopsLastFetch stays old → retried later.
+      if (fresh.length === 0) {
+        console.log('[PAYBACK] Shop-Liste leer – gespeicherte Shops bleiben erhalten');
+        return;
+      }
+      serialized(async () => {
+        // Preserve partner shops (isPartnerPage: true) that are not in the new
+        // list (e.g. Otto from /partner/).
+        const { shops: existing = [] } = await chrome.storage.local.get(['shops']);
+        const newPartners = new Set(fresh.map(s => s.partnerShortName));
+        const preserved = existing.filter(s => s.isPartnerPage && !newPartners.has(s.partnerShortName));
+        await chrome.storage.local.set({ shops: [...fresh, ...preserved], shopsLastFetch: Date.now() });
+        console.log(`[PAYBACK] ${fresh.length} Shops gespeichert` + (preserved.length ? `, ${preserved.length} Partner-Shop(s) erhalten` : ''));
+        refreshActiveBadge();
+      });
+      break;
+    }
+
+    case 'PARTNER_SHOPS_DATA': {
+      // Partner shops from the /online-punkten overview page (e.g. Otto).
+      // Only added if no entry with the same partnerShortName exists yet.
+      const fresh = Array.isArray(msg.data) ? msg.data : [];
+      autoCloseTab(tab);
+      serialized(async () => {
+        const { shops = [] } = await chrome.storage.local.get(['shops']);
+        const existingPartners = new Set(shops.map(s => s.partnerShortName));
+        const newShops = fresh.filter(s => !existingPartners.has(s.partnerShortName));
+        if (newShops.length === 0) return;
+        await chrome.storage.local.set({ shops: [...shops, ...newShops], shopsLastFetch: Date.now() });
+        console.log(`[PAYBACK] ${newShops.length} Partner-Shop(s) ergänzt (${newShops.map(s => s.name).join(', ')})`);
+        refreshActiveBadge();
+      });
+      break;
+    }
+
+    case 'COUPONS_DATA': {
+      // Activation tabs no longer send COUPONS_DATA (content-payback.js); the check
+      // stays as a safeguard: their DOM was loaded before the activation.
+      if (activationTabIds.has(tab?.id)) return;
+
+      // Not logged in: keep cached coupons (still useful for display), but mark
+      // as logged out so popup/overlay show a warning.
+      if (!msg.loggedIn) {
+        chrome.storage.local.set({ couponsLoggedIn: false });
+        autoCloseTab(tab);
+        return;
+      }
+
+      const fresh = Array.isArray(msg.data) ? msg.data : [];
+      serialized(async () => {
+        const { coupons: existing = [] } = await chrome.storage.local.get(['coupons']);
+        const now = Date.now();
+        const existingById = new Map(existing.map(c => [String(c.couponID), c]));
+        // Merge: keep coupons of partners missing from the new data – otherwise a
+        // filtered page (e.g. only Gurkerl) would wipe out all the others.
+        const newPartners = new Set(fresh.map(c => c.partnerShortName));
+        const merged = [
+          ...existing.filter(c => !newPartners.has(c.partnerShortName)),
+          ...fresh.map(c => {
+            // Just activated, but the page was loaded with the old state
+            // (e.g. refresh tab running in parallel to the activation) → keep it activated.
+            const prev = existingById.get(String(c.couponID));
+            if (!c.activated && prev?.activatedAt && now - prev.activatedAt < RECENT_ACTIVATION_MS) {
+              return { ...c, activated: true, activatable: false, comingSoon: false, activatedAt: prev.activatedAt };
+            }
+            return c;
+          }),
+        ].filter(c => {
+          // Remove expired coupons
+          if (!c.validTo) return true;
+          const t = new Date(c.validTo).getTime();
+          return isNaN(t) || t > now;
+        });
+        await chrome.storage.local.set({
+          coupons: merged,
+          couponsLastFetch: now,
+          couponsLoggedIn: true,
+        });
+        console.log(`[PAYBACK] ${fresh.length} Coupons aktualisiert, ${merged.length} gesamt (abgelaufen entfernt)`);
+        refreshActiveBadge();
+      });
+      // Fresh page data instead of merged: the cache may hold outdated coupons of other partners
+      autoActivate(fresh, 'all');
+      autoCloseTab(tab);
+      break;
+    }
+
+    case 'ACTIVATE_ALL_COUPONS':
+      activateInBackground(msg.coupons || []);
+      break;
+
+    case 'PENDING_ACTIVATIONS_DONE': {
+      // Activation tab is done: store the result in one go, then close the tab.
+      const ids = Array.isArray(msg.activatedIds) ? msg.activatedIds : [];
+      if (msg.loggedIn === false) chrome.storage.local.set({ couponsLoggedIn: false });
+      markActivated(ids).finally(() => {
+        const isActivationTab = tab?.id && (activationTabIds.has(tab.id) || (sender.url || '').includes('#pb-activate'));
+        if (isActivationTab) {
+          finishActivationTab(tab.id);
+          console.log(`[PAYBACK] Aktivierungs-Tab ${tab.id} geschlossen (${ids.length} aktiviert)`);
+        }
+      });
+      break;
+    }
+
+    case 'COUPON_ACTIVATED':
+      // Manual activation on payback.at (XHR intercept in intercept-activation.js)
+      if (msg.couponId) markActivated([msg.couponId]);
+      break;
+
+    case 'REFRESH_NOW': {
+      // Refresh button in the popup – tabs are tracked and reliably closed again
+      const started = refreshInBackground();
+      if (started) chrome.storage.local.set({ lastAutoRefresh: Date.now() });
+      sendResponse({ started });
+      break;
+    }
+  }
+}

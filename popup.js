@@ -1,16 +1,17 @@
 // ============================================================
-// PAYBACK Helper – Popup Logik
-// domain-map.js geladen davor: PAYBACK_DOMAIN_LOOKUP + normalizeName verfügbar
+// PAYBACK Helper – popup logic
+// domain-map.js is loaded first: provides PAYBACK_DOMAIN_LOOKUP, normalizeName,
+// matchShop and isActivatableNow
 // ============================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
   const {
     shops = [], coupons = [],
     shopsLastFetch, couponsLastFetch, couponsLoggedIn,
-    pointsBalance,
+    pointsBalance, activationRunning,
   } = await chrome.storage.local.get([
     'shops', 'coupons', 'shopsLastFetch', 'couponsLastFetch', 'couponsLoggedIn',
-    'pointsBalance',
+    'pointsBalance', 'activationRunning',
   ]);
 
   // Show points balance in header if available
@@ -51,7 +52,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('shop-link').href          = shop.paybackUrl + '#pb-autoclick';
 
   const matchingCoupons = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
-  renderCoupons(matchingCoupons, shop, couponsLoggedIn);
+  renderCoupons(matchingCoupons, couponsLoggedIn, !!activationRunning);
   document.getElementById('footer-match').innerHTML =
     buildFooter(shopsLastFetch, couponsLastFetch, couponsLoggedIn);
   setupRefreshButton();
@@ -59,40 +60,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupAutoActivateSelect();
 });
 
-// ---- Domain matching (same logic as background.js) ----
-
-function matchShop(hostname, shops) {
-  const cleanHost = hostname.replace(/^www\./, '');
-
-  const normedFromMap = PAYBACK_DOMAIN_LOOKUP[cleanHost];
-  if (normedFromMap) {
-    const shop = shops.find(s => normalizeName(s.name) === normedFromMap);
-    if (shop) return shop;
-  }
-
-  for (const [domain, normedName] of Object.entries(PAYBACK_DOMAIN_LOOKUP)) {
-    if (cleanHost === domain || cleanHost.endsWith('.' + domain)) {
-      const shop = shops.find(s => normalizeName(s.name) === normedName);
-      if (shop) return shop;
-    }
-  }
-
-  const hostParts = cleanHost.split('.');
-  for (const shop of shops) {
-    const slug = shop.slug.toLowerCase();
-    if (hostParts.some(part => part === slug)) return shop;
-    if (cleanHost.startsWith(slug + '.') || cleanHost === slug) return shop;
-    const normedName = normalizeName(shop.name);
-    if (normedName.length > 3 && hostParts.some(p => normalizeName(p) === normedName)) return shop;
-    const normedSlug = normalizeName(slug);
-    if (normedSlug.length > 3 && hostParts.some(p => normalizeName(p) === normedSlug)) return shop;
-  }
-  return null;
-}
-
 // ---- Render coupons ----
 
-function renderCoupons(coupons, _shop, couponsLoggedIn) {
+function renderCoupons(coupons, couponsLoggedIn, activationRunning) {
   const section = document.getElementById('coupons-section');
 
   if (couponsLoggedIn === false) {
@@ -112,13 +82,19 @@ function renderCoupons(coupons, _shop, couponsLoggedIn) {
   const comingSoon  = coupons.filter(c =>  c.comingSoon);
   const unactivated = coupons.filter(c => !c.activated && !c.comingSoon);
   const activated   = coupons.filter(c =>  c.activated);
+  // Only coupons activatable right now: no expired ones, no "coming soon" ones
+  const activatable = coupons.filter(isActivatableNow);
   let html = '';
 
   if (unactivated.length > 0) {
     html += `<div class="coupons-header">⚠ Nicht aktivierte eCoupons</div>`;
-    html += `<button class="btn-activate-all" id="btn-activate-all">
-      ⚡ Alle ${unactivated.length > 1 ? unactivated.length + ' eCoupons' : 'eCoupons'} automatisch aktivieren
-    </button>`;
+    if (activatable.length > 0) {
+      html += activationRunning
+        ? `<button class="btn-activate-all" id="btn-activate-all" disabled>⚡ Wird aktiviert…</button>`
+        : `<button class="btn-activate-all" id="btn-activate-all">
+            ⚡ Alle ${activatable.length > 1 ? activatable.length + ' eCoupons' : 'eCoupons'} automatisch aktivieren
+          </button>`;
+    }
     unactivated.forEach(c => { html += buildCouponCard(c, 'unactivated'); });
   }
   if (activated.length > 0) {
@@ -132,11 +108,11 @@ function renderCoupons(coupons, _shop, couponsLoggedIn) {
 
   section.innerHTML = html;
 
-  // Event-Listener für "Alle aktivieren" Button
+  // Event listener for the "activate all" button
   const activateAllBtn = document.getElementById('btn-activate-all');
-  if (activateAllBtn) {
+  if (activateAllBtn && !activateAllBtn.disabled) {
     activateAllBtn.addEventListener('click', () => {
-      const toActivate = unactivated
+      const toActivate = activatable
         .map(c => ({ couponId: c.couponID, partnerShortName: c.partnerShortName }));
       if (toActivate.length === 0) return;
       chrome.runtime.sendMessage({ type: 'ACTIVATE_ALL_COUPONS', coupons: toActivate });
@@ -224,11 +200,18 @@ function setupRefreshButton() {
         b.disabled = true;
       });
 
-      // Open pages directly from popup – no message passing to background needed.
-      // Content scripts extract data → send to background → storage updates → popup reloads.
-      chrome.tabs.create({ url: 'https://www.payback.at/online-punkten/alle-shops', active: false });
-      chrome.tabs.create({ url: 'https://www.payback.at/online-punkten', active: false });
-      chrome.tabs.create({ url: 'https://www.payback.at/coupons', active: false });
+      // The background opens the pages as tracked refresh tabs (reliably closed
+      // again). Content scripts deliver the data → storage update
+      // → popup reloads.
+      chrome.runtime.sendMessage({ type: 'REFRESH_NOW' }, res => {
+        if (chrome.runtime.lastError || !res?.started) {
+          // Cooldown (just refreshed) or error → re-enable the buttons
+          document.querySelectorAll('.btn-refresh').forEach(b => {
+            b.textContent = '↺ Gerade aktualisiert';
+            b.disabled = false;
+          });
+        }
+      });
     });
   });
 }
@@ -248,8 +231,8 @@ function setupOverlayToggle() {
 function setupAutoActivateSelect() {
   const sel = document.querySelector('.sel-auto-activate');
   if (!sel) return;
-  // Default: aus – aktiviert eCoupons im PAYBACK-Konto ohne Rückfrage.
-  // Die Aktivierung selbst startet background.js (storage.onChanged).
+  // Default: off – it activates eCoupons in the PAYBACK account without asking.
+  // background.js starts the activation itself (storage.onChanged).
   chrome.storage.local.get(['autoActivateMode'], ({ autoActivateMode }) => {
     sel.value = ['site', 'all'].includes(autoActivateMode) ? autoActivateMode : 'off';
   });
@@ -258,12 +241,16 @@ function setupAutoActivateSelect() {
   });
 }
 
-// Listen for storage changes to update the popup live after refresh
+// Listen for storage changes to update the popup live after refresh.
+// Debounced: several changes in quick succession (e.g. coupons +
+// activationRunning at the end of an activation) trigger only ONE reload.
+let _reloadTimer = null;
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.shopsLastFetch || changes.couponsLastFetch || changes.couponsLoggedIn || changes.coupons) {
-    // Reload the entire popup to show fresh data
-    window.location.reload();
+  if (changes.shopsLastFetch || changes.couponsLastFetch || changes.couponsLoggedIn
+      || changes.coupons || changes.activationRunning) {
+    clearTimeout(_reloadTimer);
+    _reloadTimer = setTimeout(() => window.location.reload(), 300);
   }
 });
 

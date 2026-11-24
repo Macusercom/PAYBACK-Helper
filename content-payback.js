@@ -1,8 +1,9 @@
 // ============================================================
-// PAYBACK Helper – Daten-Extraktion auf payback.at Seiten
-// Läuft auf:
-//   • /online-punkten/alle-shops  → Shop-Liste
-//   • /coupons                    → eCoupons + Partner-Filter via URL-Hash
+// PAYBACK Helper – data extraction on payback.at pages
+// Runs on:
+//   • /online-punkten/alle-shops  → shop list
+//   • /coupons                    → eCoupons + partner filter via URL hash
+//   • /coupons#pb-activate        → background activation (opened by background.js)
 // ============================================================
 
 (function () {
@@ -20,21 +21,25 @@
   if (path === '/online-punkten/alle-shops') {
     extractShops();
   } else if (path === '/online-punkten' || path === '/online-punkten/') {
-    // Übersichtsseite: enthält auch /partner/-Shops (z.B. Otto), die nicht in alle-shops sind
+    // Overview page: also contains /partner/ shops (e.g. Otto) that are missing from alle-shops
     extractPartnerShops();
+  } else if (path === '/coupons' && _hash === '#pb-activate') {
+    // Activation tab: only activate, don't send COUPONS_DATA – the DOM still
+    // shows the coupons that are about to be activated as inactive.
+    runActivationTab();
   } else if (path === '/coupons') {
     extractCoupons();
     handlePartnerFilterFromHash();
   } else if (path.startsWith('/online-punkten/') && path.length > '/online-punkten/'.length) {
-    // Individual shop page (z.B. /online-punkten/austrian-airlines)
+    // Individual shop page (e.g. /online-punkten/austrian-airlines)
     handleShopAutoClick();
   } else if (path.startsWith('/partner/') && path.length > '/partner/'.length) {
-    // Partner-Seite (z.B. /partner/otto) – anderes Layout, kein #shopNowForm
+    // Partner page (e.g. /partner/otto) – different layout, no #shopNowForm
     handleShopAutoClick();
   }
 
   // ----------------------------------------------------------
-  // Punktestand aus der Navigation extrahieren
+  // Extract the points balance from the navigation bar
   // Element: <span class="pb-navigation__member-text">9 191 °P</span>
   // ----------------------------------------------------------
   function extractPointsBalance() {
@@ -42,15 +47,15 @@
     if (!el) return;
     const text = el.textContent.trim(); // e.g. "9 191 °P"
 
-    // Kein °P sichtbar (leerer Text bei schwacher Sitzung / PIN erforderlich) →
-    // gecachten Wert NICHT überschreiben.
+    // No °P visible (empty text on a weak session / PIN required) →
+    // do NOT overwrite the cached value.
     if (!text || !text.includes('°P')) return;
 
-    // Numerischen Teil extrahieren: °P, geschützte Leerzeichen (\u00A0), normale Leerzeichen entfernen
-    const numStr = text.replace(/°P/g, '').replace(/[\s\u00A0]/g, '').trim();
-    const points = parseInt(numStr, 10);
+    // Keep digits only: strips °P and thousands separators (spaces,
+    // non-breaking spaces, dots)
+    const points = parseInt(text.replace(/\D/g, ''), 10);
 
-    // Nur speichern wenn ein sinnvoller Wert (> 0) vorhanden ist
+    // Only store a plausible value (> 0)
     if (!isNaN(points) && points > 0) {
       chrome.storage.local.set({
         pointsBalance: points,
@@ -61,7 +66,7 @@
   }
 
   // ----------------------------------------------------------
-  // Shop-Extraktion
+  // Shop extraction
   // ----------------------------------------------------------
   function extractShops() {
     const shops = [];
@@ -77,7 +82,7 @@
       try { tracking = JSON.parse(a.dataset.tracking); } catch {}
       if (!tracking.partnerShortName) return;
 
-      const title = a.title || '';
+      const title = (a.title || '').replace(/\s+/g, ' ');
       const dashIdx = title.lastIndexOf(' - ');
       const name   = dashIdx > -1 ? title.slice(0, dashIdx).trim() : title.trim();
       const points = dashIdx > -1 ? title.slice(dashIdx + 3).trim() : '';
@@ -91,16 +96,19 @@
       });
     });
 
+    // Report an empty list too so background.js closes the tab –
+    // it is not stored there.
     chrome.runtime.sendMessage({ type: 'SHOPS_DATA', data: shops });
-    showBanner(`${shops.length} Shops aktualisiert ✓`);
+    if (shops.length > 0) showBanner(`${shops.length} Shops aktualisiert ✓`);
+    else showBanner('Keine Shops gefunden – gespeicherte Liste bleibt erhalten', true);
   }
 
   // ----------------------------------------------------------
-  // Partner-Shop-Extraktion (von /online-punkten Übersicht)
-  // Erfasst Shops die nur unter /partner/ verlinkt sind (z.B. Otto),
-  // nicht unter /online-punkten/ und daher nicht in alle-shops.
-  // partnerShortName wird aus dem Logo-Dateinamen extrahiert:
-  //   z.B. otto_at_4008.png → otto_at
+  // Partner shop extraction (from the /online-punkten overview)
+  // Captures shops that are only linked under /partner/ (e.g. Otto),
+  // not under /online-punkten/, and therefore missing from alle-shops.
+  // partnerShortName is derived from the logo file name:
+  //   e.g. otto_at_4008.png → otto_at
   // ----------------------------------------------------------
   function extractPartnerShops() {
     const shops = [];
@@ -112,13 +120,13 @@
       if (!slug || seen.has(slug)) return;
       seen.add(slug);
 
-      // partnerShortName aus Logo-Dateiname ableiten (data-src-l="otto_at_4008.png" → "otto_at")
+      // Derive partnerShortName from the logo file name (data-src-l="otto_at_4008.png" → "otto_at")
       const img = a.querySelector('img[data-src-l]');
       const dataSrcL = img?.getAttribute('data-src-l') || '';
       const partnerShortName = dataSrcL.replace(/_\d+(?:_2x)?\.(?:png|svg|jpg)$/i, '').trim();
       if (!partnerShortName) return;
 
-      // Shop-Name aus title-Attribut extrahieren (z.B. "Zum OTTO Shop" → "OTTO")
+      // Extract the shop name from the title attribute (e.g. "Zum OTTO Shop" → "OTTO")
       const title = a.getAttribute('title') || '';
       let name = title
         .replace(/^Zu[mr]?\s+/i, '')
@@ -127,16 +135,16 @@
       if (!name) name = slug;
 
       const pointsEl = a.querySelector('.pb-tile__highlight-title, .pb-tile__highlight span');
-      const points = pointsEl?.textContent.trim() || '';
+      const points = (pointsEl?.textContent || '').replace(/\s+/g, ' ').trim();
 
       shops.push({
         slug,
         name,
         points,
         partnerShortName,
-        // #pb-autoclick löst handleShopAutoClick() aus (sucht "Zum Online Shop" Link)
+        // #pb-autoclick triggers handleShopAutoClick() (looks for the "Zum Online Shop" link)
         paybackUrl: `https://www.payback.at${href}#pb-autoclick`,
-        isPartnerPage: true, // Marker: nicht in alle-shops, daher beim SHOPS_DATA-Merge erhalten
+        isPartnerPage: true, // Marker: not in alle-shops, so it is preserved when merging SHOPS_DATA
       });
     });
 
@@ -147,21 +155,23 @@
   }
 
   // ----------------------------------------------------------
-  // eCoupon-Extraktion
+  // eCoupon extraction
   // ----------------------------------------------------------
-  function extractCoupons(isInitialLoad = true) {
+  function isLoggedInOnCouponsPage() {
     // PAYBACK has three body class states:
     //   "logged-in js-logged-in"           → fully authenticated
     //   "weak-logged-in js-weak-logged-in" → session partially valid (coupons visible, points may not show)
     //   neither                            → not logged in
     // Also check for Logout link and pbc-coupon elements as fallback signals.
     const cl = document.body.classList;
-    const isLoggedIn = cl.contains('logged-in') || cl.contains('js-logged-in')
-                    || cl.contains('weak-logged-in') || cl.contains('js-weak-logged-in')
-                    || !!document.querySelector('a[href*="action=Logout"]')
-                    || document.querySelectorAll('pbc-coupon[coupon]').length > 0;
+    return cl.contains('logged-in') || cl.contains('js-logged-in')
+        || cl.contains('weak-logged-in') || cl.contains('js-weak-logged-in')
+        || !!document.querySelector('a[href*="action=Logout"]')
+        || document.querySelectorAll('pbc-coupon[coupon]').length > 0;
+  }
 
-    if (!isLoggedIn) {
+  function extractCoupons() {
+    if (!isLoggedInOnCouponsPage()) {
       chrome.runtime.sendMessage({ type: 'COUPONS_DATA', data: [], loggedIn: false });
       showBanner('Nicht eingeloggt – eCoupons nicht verfügbar', true);
       return;
@@ -210,27 +220,24 @@
     });
 
     chrome.runtime.sendMessage({ type: 'COUPONS_DATA', data: coupons, loggedIn: true });
-    if (isInitialLoad) showBanner(`${coupons.length} eCoupons aktualisiert ✓`);
+    showBanner(`${coupons.length} eCoupons aktualisiert ✓`);
 
     // Intercept coupon activation XHR calls.
     // The page POSTs to ?:action=CapiProxy with activateCoupon but does NOT
     // update the coupon attribute JSON in the DOM (couponStatus stays 1).
     // We hook XMLHttpRequest.send to detect activation calls and immediately
     // mark the coupon as activated in chrome.storage.
-    if (isInitialLoad) {
-      interceptActivationRequests();
-      executePendingActivations();
-    }
+    interceptActivationRequests();
   }
 
   // ----------------------------------------------------------
-  // Partner-Filter via URL-Hash
-  // Geöffnet via: payback.at/coupons#pbf~td_aua_at
+  // Partner filter via URL hash
+  // Opened via: payback.at/coupons#pbf~td_aua_at
   //
-  // Format bewusst ohne "=" – payback.at's jQuery tut $(location.hash)
-  // und crasht bei ungültigen CSS-Selektoren wie "#pb-partner=...".
-  // Der Crash verhindert die Registrierung der Filter-Event-Handler.
-  // Mit "#pbf~..." gibt es keinen Crash → .click() funktioniert.
+  // Format deliberately without "=" – payback.at's jQuery calls $(location.hash)
+  // and crashes on invalid CSS selectors such as "#pb-partner=...".
+  // The crash prevents the filter event handlers from being registered.
+  // With "#pbf~..." there is no crash → .click() works.
   // ----------------------------------------------------------
   function handlePartnerFilterFromHash() {
     const hashMatch = _hash.match(/^#pbf~(.+)$/);
@@ -275,10 +282,10 @@
   }
 
   // ----------------------------------------------------------
-  // Auto-Redirect via Affiliate-URL
-  // Ausgelöst wenn URL-Hash #pb-autoclick gesetzt ist.
-  // Navigiert den aktuellen Tab direkt zur Affiliate-URL –
-  // kein Background-Script, kein Popup-Blocker-Problem.
+  // Auto-redirect via affiliate URL
+  // Triggered when the URL hash #pb-autoclick is set.
+  // Navigates the current tab directly to the affiliate URL –
+  // no background script, no popup blocker issue.
   // ----------------------------------------------------------
   function handleShopAutoClick() {
     if (!_hash.includes('pb-autoclick')) {
@@ -332,8 +339,8 @@
         }
       }
 
-      // Fallback 2: direkter "Zum Online Shop" Link auf /partner/-Seiten
-      // (z.B. /partner/otto – hat keinen #shopNowForm, nur einen <a>-Link)
+      // Fallback 2: direct "Zum Online Shop" link on /partner/ pages
+      // (e.g. /partner/otto – has no #shopNowForm, only an <a> link)
       const shopLink = document.querySelector('a[title="Zum Online Shop"]')
                     || document.querySelector('.pb-panorama-strap__button-wrapper a[href^="https://"]');
       if (shopLink) {
@@ -378,16 +385,44 @@
   }
 
   // ----------------------------------------------------------
-  // Hintergrund-Aktivierung ausstehender eCoupons
-  // Wird auf /coupons aufgerufen. Liest pendingActivations aus Storage,
-  // extrahiert die Sitzungs-Token direkt aus dem Seiten-Script (PB.config)
-  // und schickt für jeden Coupon einen POST an ?:action=CapiProxy.
+  // Activation tab (/coupons#pb-activate, opened by background.js)
+  // ALWAYS reports the result in exactly one message – even when not
+  // logged in or there is nothing to do – so the tab is closed right away
+  // and the coupon cache is written only once (no overlay flicker).
+  // ----------------------------------------------------------
+  async function runActivationTab() {
+    let activatedIds = [];
+    let loggedIn = true;
+    try {
+      loggedIn = isLoggedInOnCouponsPage();
+      if (!loggedIn) {
+        // Don't catch up unexpectedly later – the user starts again once logged in
+        await chrome.storage.local.remove('pendingActivations');
+        showBanner('Nicht eingeloggt – eCoupons können nicht aktiviert werden', true);
+        return;
+      }
+      activatedIds = await executePendingActivations();
+    } catch (e) {
+      console.log('[PAYBACK] Aktivierung fehlgeschlagen:', e?.message || e);
+    } finally {
+      chrome.runtime.sendMessage({ type: 'PENDING_ACTIVATIONS_DONE', activatedIds, loggedIn });
+    }
+  }
+
+  // ----------------------------------------------------------
+  // Background activation of pending eCoupons
+  // Reads pendingActivations from storage, extracts the session tokens directly
+  // from the page script (PB.config) and sends a POST to ?:action=CapiProxy for
+  // each coupon. Returns the IDs of the successfully activated coupons.
   // ----------------------------------------------------------
   async function executePendingActivations() {
     const { pendingActivations } = await chrome.storage.local.get(['pendingActivations']);
-    if (!Array.isArray(pendingActivations) || pendingActivations.length === 0) return;
+    if (!Array.isArray(pendingActivations) || pendingActivations.length === 0) return [];
 
-    // Identity-Token aus PB.config im Seiten-HTML extrahieren:
+    // Remove from storage right away to prevent double execution
+    await chrome.storage.local.remove('pendingActivations');
+
+    // Extract the identity token from PB.config in the page HTML:
     // "identity":{"salt":"<identityKey>","hash":"<identityValue>"}
     let identityKey = '', identityValue = '';
     for (const script of document.querySelectorAll('script:not([src])')) {
@@ -397,14 +432,13 @@
 
     if (!identityKey || !identityValue) {
       console.log('[PAYBACK] Identity-Token nicht gefunden – Aktivierung abgebrochen');
-      return;
+      showBanner('Aktivierung nicht möglich – bitte auf payback.at neu einloggen', true);
+      return [];
     }
 
-    // Sofort aus Storage entfernen um Doppelausführung zu verhindern
-    await chrome.storage.local.remove('pendingActivations');
     console.log('[PAYBACK] Aktiviere', pendingActivations.length, 'Coupon(s) im Hintergrund…');
 
-    let successCount = 0;
+    const activatedIds = [];
     for (const { couponId, partnerShortName } of pendingActivations) {
       try {
         const body = new URLSearchParams({
@@ -426,12 +460,8 @@
         });
 
         if (resp.ok) {
-          chrome.runtime.sendMessage({
-            type: 'COUPON_ACTIVATED',
-            couponId: String(couponId),
-            partnerShortName: partnerShortName || null,
-          });
-          successCount++;
+          // Collected instead of reported one by one: a single storage write at the end
+          activatedIds.push(String(couponId));
           console.log('[PAYBACK] Coupon', couponId, '(', partnerShortName, ') aktiviert ✓');
         } else {
           console.log('[PAYBACK] Coupon', couponId, 'Fehler:', resp.status);
@@ -441,9 +471,8 @@
       }
     }
 
-    showBanner(`${successCount} von ${pendingActivations.length} eCoupon(s) aktiviert ✓`);
-    // Tab-Schließ-Signal: Background wartet auf diese Nachricht
-    chrome.runtime.sendMessage({ type: 'PENDING_ACTIVATIONS_DONE' });
+    showBanner(`${activatedIds.length} von ${pendingActivations.length} eCoupon(s) aktiviert ✓`);
+    return activatedIds;
   }
 
   function scrollToNotActivated() {
@@ -456,8 +485,8 @@
   }
 
   // ----------------------------------------------------------
-  // Kleines Status-Banner
-  // persistent = true → bleibt bis zum nächsten Aufruf
+  // Small status banner
+  // persistent = true → stays until the next call
   // ----------------------------------------------------------
   function showBanner(text, isWarning = false, persistent = false) {
     if (_activeBanner) { try { _activeBanner.remove(); } catch {} }

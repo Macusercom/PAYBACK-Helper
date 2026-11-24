@@ -1,156 +1,180 @@
 // ============================================================
-// PAYBACK Helper – Shop-Overlay auf Partner-Websites
-// Läuft auf allen Seiten außer payback.at
-// domain-map.js wird vorher geladen (definiert PAYBACK_DOMAIN_LOOKUP + normalizeName)
+// PAYBACK Helper – shop overlay on partner websites
+// Runs on all pages except payback.at
+// domain-map.js is loaded first (PAYBACK_DOMAIN_LOOKUP, normalizeName,
+// matchShop, isActivatableNow)
 // ============================================================
 
 (function () {
-  if (window !== window.top) return; // Keine iFrames
+  if (window !== window.top) return; // No iframes
 
   const hostname   = window.location.hostname;
   const dismissKey = `pb_dismissed_${hostname}`;
 
-  let _currentWidget     = null;
+  const COLOR_ORANGE = '#E87722';
+  const COLOR_GREEN  = '#2E7D32';
+  const COLOR_BLUE   = '#0046AA';
+
+  let _widget            = null;  // overlay element (created once, afterwards only refilled)
+  let _toggleBtn         = null;  // small °P button after closing
   let _currentShop       = null;
-  let _latestCoupons     = []; // always kept up-to-date by storage listener
+  let _latestCoupons     = [];    // always kept up to date by the storage listener
   let _couponsLoggedIn   = null;
   let _couponsLastFetch  = null;
+  let _activationRunning = false;
+  let _renderedSig       = '';    // state of the last rendered content
+  let _renderTimer       = null;
+  let _checking          = false;
 
   setTimeout(checkAndShow, 1200);
 
   async function checkAndShow() {
-    const { shops = [], coupons = [], shopsLastFetch, couponsLastFetch, couponsLoggedIn, overlayEnabled, [dismissKey]: wasDismissed } =
-      await chrome.storage.local.get(['shops', 'coupons', 'shopsLastFetch', 'couponsLastFetch', 'couponsLoggedIn', 'overlayEnabled', dismissKey]);
+    if (_checking || _widget || _toggleBtn) return;
+    _checking = true;
+    try {
+      const {
+        shops = [], coupons = [], shopsLastFetch, couponsLastFetch, couponsLoggedIn,
+        overlayEnabled, activationRunning, [dismissKey]: wasDismissed,
+      } = await chrome.storage.local.get([
+        'shops', 'coupons', 'shopsLastFetch', 'couponsLastFetch', 'couponsLoggedIn',
+        'overlayEnabled', 'activationRunning', dismissKey,
+      ]);
 
-    // Overlay disabled via popup toggle (default: enabled)
-    if (overlayEnabled === false) return;
+      // Overlay disabled via popup toggle (default: enabled)
+      if (overlayEnabled === false) return;
+      if (!shopsLastFetch || shops.length === 0) return;
 
-    if (!shopsLastFetch || shops.length === 0) return;
+      const shop = matchShop(hostname, shops);
+      if (!shop) return;
 
-    const shop = matchShop(hostname, shops);
-    if (!shop) return;
+      _currentShop       = shop;
+      _latestCoupons     = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
+      _couponsLoggedIn   = couponsLoggedIn;
+      _couponsLastFetch  = couponsLastFetch;
+      _activationRunning = !!activationRunning;
 
-    _currentShop   = shop;
-    _latestCoupons = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
-    _couponsLoggedIn = couponsLoggedIn;
-    _couponsLastFetch = couponsLastFetch;
-
-    if (wasDismissed) {
-      // Was dismissed earlier in this browser session – show toggle instead of full overlay
-      showToggle(shop);
-    } else {
-      showOverlay(shop, _latestCoupons);
+      if (_widget || _toggleBtn) return; // shown elsewhere in the meantime
+      if (wasDismissed) {
+        // Dismissed earlier – only show the small toggle button
+        showToggle();
+      } else {
+        showOverlay();
+      }
+    } catch {
+      // Extension was reloaded – this content script is orphaned
+    } finally {
+      _checking = false;
     }
   }
 
-  // React to storage changes: coupon updates, overlay toggle
+  // React to storage changes: coupons, login state, activation, toggle
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
 
-    // Overlay toggled off → remove everything immediately
-    if (changes.overlayEnabled && changes.overlayEnabled.newValue === false) {
-      if (_currentWidget) { _currentWidget.remove(); _currentWidget = null; }
-      if (_toggleBtn) { _toggleBtn.remove(); _toggleBtn = null; }
-      return;
-    }
-    // Overlay toggled on → show overlay (re-run checkAndShow if needed)
-    if (changes.overlayEnabled && changes.overlayEnabled.newValue === true) {
-      chrome.storage.local.remove(dismissKey);
-      if (_currentShop) {
-        showOverlay(_currentShop, _latestCoupons);
-      } else {
-        checkAndShow(); // first time — need to load shop data
+    if (changes.overlayEnabled) {
+      // Overlay switched off → remove everything immediately
+      if (changes.overlayEnabled.newValue === false) {
+        removeAll();
+        return;
       }
+      // Overlay switched on → show the overlay
+      if (changes.overlayEnabled.newValue === true) {
+        chrome.storage.local.remove(dismissKey);
+        if (_toggleBtn) { _toggleBtn.remove(); _toggleBtn = null; }
+        if (_currentShop) showOverlay();
+        else checkAndShow(); // first time – load shop data
+        return;
+      }
+    }
+
+    if (changes.couponsLoggedIn)   _couponsLoggedIn   = changes.couponsLoggedIn.newValue;
+    if (changes.couponsLastFetch)  _couponsLastFetch  = changes.couponsLastFetch.newValue;
+    if (changes.activationRunning) _activationRunning = !!changes.activationRunning.newValue;
+
+    if (!_currentShop) {
+      // Shop list arrived only after the page loaded (e.g. first install)
+      if (changes.shops) checkAndShow();
       return;
     }
 
-    // Track login state changes
-    if (changes.couponsLoggedIn !== undefined) {
-      _couponsLoggedIn = changes.couponsLoggedIn.newValue;
+    if (changes.shops) {
+      // The shop's points/URL may have changed
+      const updated = matchShop(hostname, changes.shops.newValue || []);
+      if (updated) _currentShop = updated;
     }
-    if (changes.couponsLastFetch !== undefined) {
-      _couponsLastFetch = changes.couponsLastFetch.newValue;
-    }
-
-    if (!_currentShop) return;
-
-    // Update coupons if changed
     if (changes.coupons) {
       _latestCoupons = (changes.coupons.newValue || [])
         .filter(c => c.partnerShortName === _currentShop.partnerShortName);
     }
 
-    // Rebuild overlay if visible (login state or coupons changed)
-    if (changes.coupons || changes.couponsLoggedIn) {
-      if (_currentWidget && document.body.contains(_currentWidget)) {
-        _currentWidget.remove();
-        _currentWidget = null;
-        showOverlay(_currentShop, _latestCoupons);
-      } else if (_toggleBtn && document.body.contains(_toggleBtn)) {
-        // Only toggle button visible – update color and store fresh coupons for re-show
-        const unactivated = _latestCoupons.filter(c => !c.activated && !c.comingSoon);
-        const activated   = _latestCoupons.filter(c => c.activated);
-        _toggleBtn.style.background = unactivated.length > 0 ? '#E87722'
-                                    : activated.length > 0   ? '#2E7D32'
-                                    : '#0046AA';
-      }
+    if (changes.coupons || changes.couponsLoggedIn || changes.couponsLastFetch
+        || changes.activationRunning || changes.shops) {
+      scheduleUpdate();
     }
   });
 
   // ----------------------------------------------------------
-  // Domain-Matching (nutzt PAYBACK_DOMAIN_LOOKUP aus domain-map.js)
+  // Debounce updates: during an activation several storage changes arrive
+  // in quick succession (coupons, activationRunning, ...). The overlay is
+  // rendered only once, and only if something visible changed for THIS
+  // shop – changes to other partners' coupons ("all" mode) leave the
+  // overlay untouched.
   // ----------------------------------------------------------
-  function matchShop(hostname, shops) {
-    const cleanHost = hostname.replace(/^www\./, '');
+  function scheduleUpdate() {
+    clearTimeout(_renderTimer);
+    _renderTimer = setTimeout(applyUpdate, 150);
+  }
 
-    // 1. Direct lookup via domain map
-    const normedFromMap = PAYBACK_DOMAIN_LOOKUP[cleanHost];
-    if (normedFromMap) {
-      const shop = shops.find(s => normalizeName(s.name) === normedFromMap);
-      if (shop) return shop;
+  function applyUpdate() {
+    if (_widget && document.contains(_widget)) {
+      if (stateSignature() !== _renderedSig) renderWidget();
+    } else if (_toggleBtn && document.contains(_toggleBtn)) {
+      _toggleBtn.style.background = accentColorFor(_latestCoupons);
     }
+  }
 
-    // 2. Subdomain variants (e.g. at.ecco.com)
-    for (const [domain, normedName] of Object.entries(PAYBACK_DOMAIN_LOOKUP)) {
-      if (cleanHost === domain || cleanHost.endsWith('.' + domain)) {
-        const shop = shops.find(s => normalizeName(s.name) === normedName);
-        if (shop) return shop;
-      }
-    }
+  function stateSignature() {
+    const s = _currentShop || {};
+    return JSON.stringify([
+      s.partnerShortName, s.name, s.points, s.paybackUrl,
+      _couponsLoggedIn === false,
+      isDataStale(),
+      // Only relevant if this shop has an activate button
+      _activationRunning && _latestCoupons.some(isActivatableNow),
+      _latestCoupons.map(c => [
+        c.couponID, !!c.activated, !!c.comingSoon, c.validFrom, c.validTo, c.headline, c.subline,
+      ]),
+    ]);
+  }
 
-    // 3. Slug/name fallback
-    const hostParts = cleanHost.split('.');
-    for (const shop of shops) {
-      const slug = shop.slug.toLowerCase();
-      if (hostParts.some(part => part === slug)) return shop;
-      if (cleanHost.startsWith(slug + '.') || cleanHost === slug) return shop;
-      const normedName = normalizeName(shop.name);
-      if (normedName.length > 3 && hostParts.some(p => normalizeName(p) === normedName)) return shop;
-      const normedSlug = normalizeName(slug);
-      if (normedSlug.length > 3 && hostParts.some(p => normalizeName(p) === normedSlug)) return shop;
-    }
-    return null;
+  function isDataStale() {
+    return !!_couponsLastFetch && (Date.now() - _couponsLastFetch) > 25 * 3600 * 1000;
+  }
+
+  function accentColorFor(coupons) {
+    if (coupons.some(c => !c.activated && !c.comingSoon)) return COLOR_ORANGE;
+    if (coupons.some(c => c.activated)) return COLOR_GREEN;
+    return COLOR_BLUE;
+  }
+
+  function removeAll() {
+    clearTimeout(_renderTimer);
+    if (_widget) { _widget.remove(); _widget = null; }
+    if (_toggleBtn) { _toggleBtn.remove(); _toggleBtn = null; }
   }
 
   // ----------------------------------------------------------
-  // Kleiner Toggle-Button, der nach Schließen des Widgets bleibt
+  // Small toggle button that stays after the widget is closed
   // ----------------------------------------------------------
-  let _toggleBtn = null;
-
-  function showToggle(shop) {
+  function showToggle() {
     if (_toggleBtn) return;
-    const unactivated = _latestCoupons.filter(c => !c.activated && !c.comingSoon);
-    const activated   = _latestCoupons.filter(c => c.activated);
-    const btnColor = unactivated.length > 0 ? '#E87722'
-                   : activated.length > 0   ? '#2E7D32'
-                   : '#0046AA';
     const btn = document.createElement('button');
     _toggleBtn = btn;
     btn.title = 'PAYBACK Helper anzeigen';
     btn.textContent = '°P';
     btn.style.cssText = `
       position:fixed;bottom:20px;right:20px;z-index:2147483647;
-      background:${btnColor};color:white;border:none;border-radius:50%;
+      background:${accentColorFor(_latestCoupons)};color:white;border:none;border-radius:50%;
       width:40px;height:40px;font-size:13px;font-weight:bold;
       cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.3);
       display:flex;align-items:center;justify-content:center;
@@ -159,23 +183,22 @@
       btn.remove();
       _toggleBtn = null;
       chrome.storage.local.remove(dismissKey);
-      showOverlay(shop, _latestCoupons); // always uses current data
+      showOverlay(); // always uses the current data
     });
     document.body.appendChild(btn);
   }
 
   // ----------------------------------------------------------
-  // Overlay-Widget
+  // Overlay widget
+  // The element is created only ONCE (with slide-in). Later updates only
+  // replace its content – no animation, the scroll position is kept.
   // ----------------------------------------------------------
-  function showOverlay(shop, coupons) {
-    const comingSoon  = coupons.filter(c =>  c.comingSoon);
-    const unactivated = coupons.filter(c => !c.activated && !c.comingSoon);
-    const activated   = coupons.filter(c =>  c.activated);
-    const hasCoupons  = coupons.length > 0;
-
-    const accentColor = unactivated.length > 0 ? '#E87722'
-                      : activated.length > 0   ? '#2E7D32'
-                      : '#0046AA';
+  function showOverlay() {
+    if (!_currentShop) return;
+    if (_widget && document.contains(_widget)) {
+      renderWidget();
+      return;
+    }
 
     const widget = document.createElement('div');
     widget.id = 'pb-assistant-widget';
@@ -183,16 +206,41 @@
       position: fixed; bottom: 20px; right: 20px; z-index: 2147483647;
       width: 300px; max-height: calc(100vh - 40px); background: #fff; border-radius: 12px;
       box-shadow: 0 4px 20px rgba(0,0,0,0.25); overflow-y: auto; overflow-x: hidden;
-      border: 2px solid ${accentColor};
+      border: 2px solid ${COLOR_BLUE};
       font-family: Arial, Helvetica, sans-serif; font-size: 14px;
       animation: pb-slide-in 0.3s ease;
     `;
+    // The style stays in the widget permanently – it is not replaced when
+    // refilling, otherwise Chrome could restart the slide-in animation.
+    const style = document.createElement('style');
+    style.textContent = `
+      @keyframes pb-slide-in { from{transform:translateY(20px);opacity:0} to{transform:translateY(0);opacity:1} }
+      #pb-assistant-widget *{box-sizing:border-box;}
+    `;
+    const content = document.createElement('div');
+    content.className = 'pb-content';
+    widget.append(style, content);
+    widget.addEventListener('animationend', () => { widget.style.animation = 'none'; }, { once: true });
 
-    function formatDate(iso) {
-      if (!iso) return '';
-      try { return new Date(iso).toLocaleDateString('de-AT', { day:'2-digit', month:'2-digit', year:'numeric' }); }
-      catch { return ''; }
-    }
+    _widget = widget;
+    renderWidget();
+    document.body.appendChild(widget);
+  }
+
+  function renderWidget() {
+    const widget = _widget;
+    const shop   = _currentShop;
+    if (!widget || !shop) return;
+    const content = widget.querySelector('.pb-content');
+    if (!content) return;
+
+    const coupons     = _latestCoupons;
+    const comingSoon  = coupons.filter(c =>  c.comingSoon);
+    const unactivated = coupons.filter(c => !c.activated && !c.comingSoon);
+    const activated   = coupons.filter(c =>  c.activated);
+    const activatable = coupons.filter(isActivatableNow);
+    const hasCoupons  = coupons.length > 0;
+    const accentColor = accentColorFor(coupons);
 
     // Build coupon cards HTML
     let couponHtml = '';
@@ -200,24 +248,31 @@
       couponHtml += `<div style="padding:0 14px 14px;">`;
 
       if (unactivated.length > 0) {
-        couponHtml += `<div style="font-size:11px;font-weight:bold;color:#E87722;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;">Nicht aktivierte eCoupons</div>`;
-        couponHtml += `
-          <button id="pb-activate-all-btn" style="
-            display:block;width:100%;margin-bottom:10px;padding:8px 12px;
-            background:#E87722;color:white;border:none;border-radius:6px;
-            font-size:13px;font-weight:bold;cursor:pointer;text-align:center;
-          ">⚡ Alle ${unactivated.length > 1 ? unactivated.length + ' eCoupons' : 'eCoupons'} automatisch aktivieren</button>`;
+        couponHtml += `<div style="font-size:11px;font-weight:bold;color:${COLOR_ORANGE};text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;">Nicht aktivierte eCoupons</div>`;
+        if (activatable.length > 0) {
+          const running = _activationRunning;
+          const label = running
+            ? '⚡ Wird aktiviert…'
+            : `⚡ Alle ${activatable.length > 1 ? activatable.length + ' eCoupons' : 'eCoupons'} automatisch aktivieren`;
+          couponHtml += `
+            <button class="pb-activate-all-btn" ${running ? 'disabled' : ''} style="
+              display:block;width:100%;margin-bottom:10px;padding:8px 12px;
+              background:${COLOR_ORANGE};color:white;border:none;border-radius:6px;
+              font-size:13px;font-weight:bold;cursor:${running ? 'default' : 'pointer'};text-align:center;
+              opacity:${running ? '0.7' : '1'};
+            ">${label}</button>`;
+        }
         unactivated.forEach(c => {
           const validTo    = formatDate(c.validTo);
           const filterUrl  = `https://www.payback.at/coupons#pbf~${encodeURIComponent(c.partnerShortName)}`;
           const isExpired  = c.validTo ? new Date(c.validTo).getTime() < Date.now() : false;
           couponHtml += `
-            <div style="background:#FFF3E0;border:1px solid #E87722;border-radius:8px;padding:10px 12px;margin-bottom:8px;">
-              <div style="font-weight:bold;color:#E87722;font-size:15px;">${esc(c.headline)}</div>
+            <div style="background:#FFF3E0;border:1px solid ${COLOR_ORANGE};border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+              <div style="font-weight:bold;color:${COLOR_ORANGE};font-size:15px;">${esc(c.headline)}</div>
               ${c.subline ? `<div style="color:#444;font-size:12px;margin-top:2px;">${esc(c.subline)}</div>` : ''}
               ${validTo   ? `<div style="color:#888;font-size:11px;margin-top:4px;">Gültig bis ${validTo}</div>` : ''}
               ${!isExpired
-                ? `<a href="${filterUrl}" target="_blank" style="display:inline-block;margin-top:8px;background:#E87722;color:white;padding:5px 12px;border-radius:5px;text-decoration:none;font-size:12px;font-weight:bold;">Auf payback.at ansehen →</a>`
+                ? `<a href="${filterUrl}" target="_blank" style="display:inline-block;margin-top:8px;background:${COLOR_ORANGE};color:white;padding:5px 12px;border-radius:5px;text-decoration:none;font-size:12px;font-weight:bold;">Auf payback.at ansehen →</a>`
                 : `<div style="color:#888;font-size:11px;margin-top:6px;">⏰ Aktivierungszeitraum abgelaufen</div>`
               }
             </div>`;
@@ -225,15 +280,15 @@
       }
 
       if (activated.length > 0) {
-        couponHtml += `<div style="font-size:11px;font-weight:bold;color:#2E7D32;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;${unactivated.length > 0 ? 'margin-top:4px;' : ''}">Aktivierte eCoupons</div>`;
+        couponHtml += `<div style="font-size:11px;font-weight:bold;color:${COLOR_GREEN};text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;${unactivated.length > 0 ? 'margin-top:4px;' : ''}">Aktivierte eCoupons</div>`;
         activated.forEach(c => {
           const validTo = formatDate(c.validTo);
           couponHtml += `
-            <div style="background:#E8F5E9;border:1px solid #2E7D32;border-radius:8px;padding:10px 12px;margin-bottom:8px;">
-              <div style="font-weight:bold;color:#2E7D32;font-size:15px;">${esc(c.headline)} ✓</div>
+            <div style="background:#E8F5E9;border:1px solid ${COLOR_GREEN};border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+              <div style="font-weight:bold;color:${COLOR_GREEN};font-size:15px;">${esc(c.headline)} ✓</div>
               ${c.subline ? `<div style="color:#444;font-size:12px;margin-top:2px;">${esc(c.subline)}</div>` : ''}
               ${validTo   ? `<div style="color:#888;font-size:11px;margin-top:4px;">Gültig bis ${validTo}</div>` : ''}
-              <div style="color:#2E7D32;font-size:11px;margin-top:4px;font-weight:bold;">✓ Bereits aktiviert</div>
+              <div style="color:${COLOR_GREEN};font-size:11px;margin-top:4px;font-weight:bold;">✓ Bereits aktiviert</div>
             </div>`;
         });
       }
@@ -257,31 +312,29 @@
     }
 
     const couponBadge = unactivated.length > 0
-      ? `<div style="padding:0 14px 6px;color:#E87722;font-size:12px;font-weight:bold;">⚠ ${unactivated.length} eCoupon${unactivated.length > 1 ? 's' : ''} nicht aktiviert!</div>`
+      ? `<div style="padding:0 14px 6px;color:${COLOR_ORANGE};font-size:12px;font-weight:bold;">⚠ ${unactivated.length} eCoupon${unactivated.length > 1 ? 's' : ''} nicht aktiviert!</div>`
       : activated.length > 0
-        ? `<div style="padding:0 14px 6px;color:#2E7D32;font-size:12px;font-weight:bold;">✓ ${activated.length} eCoupon${activated.length > 1 ? 's' : ''} aktiviert</div>`
+        ? `<div style="padding:0 14px 6px;color:${COLOR_GREEN};font-size:12px;font-weight:bold;">✓ ${activated.length} eCoupon${activated.length > 1 ? 's' : ''} aktiviert</div>`
         : '';
 
-    widget.innerHTML = `
-      <style>
-        @keyframes pb-slide-in { from{transform:translateY(20px);opacity:0} to{transform:translateY(0);opacity:1} }
-        #pb-assistant-widget *{box-sizing:border-box;}
-      </style>
+    const scrollTop = widget.scrollTop;
+    widget.style.borderColor = accentColor;
+    content.innerHTML = `
       <div style="background:${accentColor};color:white;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;">
         <div>
           <span style="font-weight:bold;font-size:15px;">°P PAYBACK</span>
           <span style="margin-left:6px;font-size:13px;opacity:0.9;">${esc(shop.name)}</span>
         </div>
-        <button id="pb-close-btn" style="background:none;border:none;cursor:pointer;color:white;font-size:20px;padding:0 4px;line-height:1;" title="Schließen">×</button>
+        <button class="pb-close-btn" style="background:none;border:none;cursor:pointer;color:white;font-size:20px;padding:0 4px;line-height:1;" title="Schließen">×</button>
       </div>
 
       <div style="padding:10px 14px ${hasCoupons ? '12px' : '18px'};display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div style="flex:1 1 auto;min-width:0;">
           <div style="color:#555;font-size:12px;">Punkte sammeln</div>
-          <div style="font-weight:bold;color:#0046AA;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(shop.points)}</div>
+          <div style="font-weight:bold;color:${COLOR_BLUE};font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(shop.points)}</div>
         </div>
         <a href="${escAttr(shop.paybackUrl + '#pb-autoclick')}" target="_blank"
-           style="flex:0 0 auto;background:#0046AA;color:white;padding:7px 14px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:bold;white-space:nowrap;">
+           style="flex:0 0 auto;background:${COLOR_BLUE};color:white;padding:7px 14px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:bold;white-space:nowrap;">
           Über PAYBACK kaufen →
         </a>
       </div>
@@ -290,28 +343,40 @@
       ${couponHtml}
       ${buildWarnings()}
     `;
+    widget.scrollTop = scrollTop;
+    _renderedSig = stateSignature();
 
-    document.body.appendChild(widget);
-    _currentWidget = widget;
-
-    document.getElementById('pb-close-btn').addEventListener('click', () => {
+    content.querySelector('.pb-close-btn')?.addEventListener('click', () => {
       widget.style.transition = 'opacity 0.2s';
       widget.style.opacity = '0';
-      setTimeout(() => { widget.remove(); _currentWidget = null; showToggle(shop); }, 200);
       chrome.storage.local.set({ [dismissKey]: true });
+      setTimeout(() => {
+        widget.remove();
+        // Only reset if no new widget has been shown in the meantime
+        if (_widget === widget) {
+          _widget = null;
+          showToggle();
+        }
+      }, 200);
     });
 
-    const activateAllBtn = document.getElementById('pb-activate-all-btn');
-    if (activateAllBtn) {
+    const activateAllBtn = content.querySelector('.pb-activate-all-btn');
+    if (activateAllBtn && !activateAllBtn.disabled) {
       activateAllBtn.addEventListener('click', () => {
+        // Only coupons activatable right now: no expired ones, no "coming soon" ones
         const toActivate = _latestCoupons
-          .filter(c => !c.activated && (!c.validTo || new Date(c.validTo).getTime() > Date.now()))
+          .filter(isActivatableNow)
           .map(c => ({ couponId: c.couponID, partnerShortName: c.partnerShortName }));
         if (toActivate.length === 0) return;
-        chrome.runtime.sendMessage({ type: 'ACTIVATE_ALL_COUPONS', coupons: toActivate });
+        try {
+          chrome.runtime.sendMessage({ type: 'ACTIVATE_ALL_COUPONS', coupons: toActivate });
+        } catch {
+          return; // Extension was reloaded – page needs a reload
+        }
         activateAllBtn.textContent = '⚡ Wird aktiviert…';
         activateAllBtn.disabled = true;
         activateAllBtn.style.opacity = '0.7';
+        activateAllBtn.style.cursor = 'default';
       });
     }
   }
@@ -319,20 +384,26 @@
   function buildWarnings() {
     const warnings = [];
     if (_couponsLoggedIn === false) {
-      warnings.push('⚠ Nicht eingeloggt – <a href="https://www.payback.at/coupons" target="_blank" style="color:#E87722;font-weight:bold;">einloggen</a> für eCoupons');
-    } else if (_couponsLastFetch && (Date.now() - _couponsLastFetch) > 25 * 3600 * 1000) {
+      warnings.push(`⚠ Nicht eingeloggt – <a href="https://www.payback.at/coupons" target="_blank" style="color:${COLOR_ORANGE};font-weight:bold;">einloggen</a> für eCoupons`);
+    } else if (isDataStale()) {
       warnings.push('eCoupon-Daten älter als 24h – werden automatisch aktualisiert');
     }
     if (warnings.length === 0) return '';
-    return `<div style="padding:4px 14px 10px;font-size:11px;color:#E87722;text-align:center;">${warnings.join('<br>')}</div>`;
+    return `<div style="padding:4px 14px 10px;font-size:11px;color:${COLOR_ORANGE};text-align:center;">${warnings.join('<br>')}</div>`;
+  }
+
+  function formatDate(iso) {
+    if (!iso) return '';
+    try { return new Date(iso).toLocaleDateString('de-AT', { day:'2-digit', month:'2-digit', year:'numeric' }); }
+    catch { return ''; }
   }
 
   function esc(str) {
     if (!str) return '';
-    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
   function escAttr(str) {
     if (!str) return '#';
-    return str.replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    return String(str).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
 })();

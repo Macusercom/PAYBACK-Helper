@@ -1,5 +1,5 @@
 // ============================================================
-// PAYBACK Assistent – Domain-Map
+// PAYBACK Assistent – domain map
 // Loaded via importScripts() in background.js
 // Loaded as first content script in manifest.json
 // Loaded as <script> in popup.html
@@ -8,14 +8,15 @@
 // Key   = domain (without www.) to match against the current hostname
 // Value = normalized Payback shop name, i.e. normalizeName(shop.name)
 //
-// ALSO exported: normalizeName(str) helper function
+// ALSO exported: normalizeName(str), matchShop(hostname, shops) and
+// isActivatableNow(coupon) – shared by background, overlay and popup.
 //
-// normalizeName transliteriert deutsche Umlaute (ä→ae, ö→oe, ü→ue, ß→ss),
-// bevor alles Nicht-Alphanumerische entfernt wird. Ohne diese Stufe wuerde
-// "Kärcher" zu "krcher" verstuemmelt und der Hostname-Fallback in matchShop()
-// (kaercher.com → "kaercher") koennte den Shop nie finden.
-// Wird die Funktion geaendert, muessen die Values unten mitgezogen werden --
-// sie werden nirgends persistiert, ein Storage-Reset ist also nicht noetig.
+// normalizeName transliterates German umlauts (ä→ae, ö→oe, ü→ue, ß→ss)
+// before stripping everything non-alphanumeric. Without this step
+// "Kärcher" would be mangled to "krcher" and the hostname fallback in
+// matchShop() (kaercher.com → "kaercher") could never find the shop.
+// If the function changes, the values below must be updated to match --
+// they are not persisted anywhere, so no storage reset is needed.
 
 function normalizeName(str) {
   if (!str) return '';
@@ -26,7 +27,7 @@ function normalizeName(str) {
     .replace(/ö/g, 'oe')
     .replace(/ü/g, 'ue')
     .replace(/ß/g, 'ss')
-    // uebrige Akzente abtragen: é→e, å→a, ç→c ...
+    // strip remaining accents: é→e, å→a, ç→c ...
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]/g, '');
@@ -219,7 +220,7 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "nici.de":                 "nici",
   "nike.com":                "nike",
   "nike.at":                 "nike",
-  "ninjakitchen.at":         "sharkninja",                 // ehem. "Ninja Kitchen" -> SharkNinja
+  "ninjakitchen.at":         "sharkninja",                 // formerly "Ninja Kitchen" -> SharkNinja
   "nordpass.com":            "nordpass",
   "nordvpn.com":             "nordvpn",
   "notino.at":               "notino",
@@ -263,7 +264,7 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "seidensticker.com":       "seidensticker",
   "sensilab.at":             "sensilab",
   "sephora.at":              "sephora",
-  "sharkclean.eu":           "sharkninja",                 // ehem. "Shark Clean" -> SharkNinja
+  "sharkclean.eu":           "sharkninja",                 // formerly "Shark Clean" -> SharkNinja
   "shirtinator.at":          "shirtinator",
   "shoe4you.com":            "shoe4you",
   "shop4runners.com":        "shop4runners",
@@ -297,7 +298,7 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "trip.com":                "tripcom",
   "tuicruises.com":          "tuicruises",
   "ullapopken.at":           "ullapopken",
-  "underarmour.at":          "underarmout",                // Payback-Tippfehler: "Under Armout"
+  "underarmour.at":          "underarmout",                // Payback typo: "Under Armout"
   "underarmour.com":         "underarmout",
   "urbanoutfitters.com":     "urbanoutfitters",
   "urlaubsbox.com":          "urlaubsbox",
@@ -335,7 +336,6 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "bosch-home.com":          "boschhausgeraete",
   "buttinette.com":          "buttinette",
   "channel21.de":            "channel21",
-  "check24.at":              "check24",
   "christ.de":               "christ",
   "dm.at":                   "dmdrogeriemarkt",            // Payback: "dm Drogerie Markt"
   "douglas.at":              "douglas",
@@ -380,7 +380,7 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "heine.com":               "heine",
   "oeamtc.at":               "oeamtc",
 
-  // ---- Korrekturen & neue Domains ----
+  // ---- Corrections & new domains ----
   "bp.at":                   "bp",
   "bp.com":                  "bp",
   "hannoversche.at":         "hannoverscheleben",
@@ -395,8 +395,6 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "at.readly.com":           "readly",
   "reisewelt.at":            "reisewelt",
   "running-point.at":        "runningpointat",
-  "scalable.capital":        "scalablecapital",
-  "de.scalable.capital":     "scalablecapital",
   "schaefer-shop.at":        "schaefer",                     // Payback: "Schäfer"
   "sixt.at":                 "sixt",
   "sixt.de":                 "sixt",
@@ -415,13 +413,13 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "zalando-lounge.at":       "zalandolounge",
   "zooplus.at":              "zooplus",
 
-  // ---- Neue Partner (Stand 09.09.2026) ----
+  // ---- New partners (as of 2026-09-09) ----
   "bergfreunde.at":          "bergfreunde",
   "bergfreunde.de":          "bergfreunde",
   "cfab.com":                "cfabbycreamyfabrics",        // Payback: "cfab by creamy fabrics"
   "creamyfabrics.com":       "cfabbycreamyfabrics",
   "eurowings.com":           "eurowings",
-  "eurowings-holidays.com":  "eurowingsholiday",           // Payback: "Eurowings Holiday" (ohne s)
+  "eurowings-holidays.com":  "eurowingsholiday",           // Payback: "Eurowings Holiday" (without s)
   "freitag.ch":              "freitag",
   "gigasport.at":            "gigasport",
   "goldentree.de":           "goldentree",
@@ -439,10 +437,66 @@ const PAYBACK_DOMAIN_LOOKUP = {
   "turbopass.com":           "turbopass",
   "zenhotels.com":           "zenhotels",
 
-  // ---- Neue Partner (Stand 28.09.2026) ----
-  // Payback listet Anker (Powerbanks/Ladegeraete) neu; die Audio-Submarke
-  // "Soundcore" ist aus der Partnerliste verschwunden. soundcore.com bleibt
-  // bewusst unverknuepft -- die Partnerseite nennt keine Submarken, eine
-  // Umleitung auf Anker waere geraten und koennte ein falsches °P-Badge zeigen.
+  // ---- New partners (as of 2026-09-28) ----
+  // Payback newly lists Anker (power banks/chargers); the audio sub-brand
+  // "Soundcore" has disappeared from the partner list. soundcore.com stays
+  // deliberately unmapped -- the partner page names no sub-brands, so mapping
+  // it to Anker would be a guess and could show a wrong °P badge.
   "anker.com":               "anker",
+
+  // ---- New partners (as of 2026-11-24) ----
+  // CHECK24: /online-punkten/check24, partnerShortName "check24_at"
+  "check24.at":              "check24",
+  // Scalable Capital: /online-punkten/scalablecapital, partnerShortName "f101428_at".
+  // scalable.capital redirects Austrian visitors to at.scalable.capital.
+  "scalable.capital":        "scalablecapital",
+  "at.scalable.capital":     "scalablecapital",
+  "de.scalable.capital":     "scalablecapital",
 };
+
+// ---- Shared helpers (background.js, content-notify.js, popup.js) ----
+
+// Hostname → shop from the stored shop list (or null)
+function matchShop(hostname, shops) {
+  const cleanHost = hostname.replace(/^www\./, '');
+
+  // 1. Direct domain lookup via PAYBACK_DOMAIN_LOOKUP (most accurate)
+  const normalizedFromMap = PAYBACK_DOMAIN_LOOKUP[cleanHost];
+  if (normalizedFromMap) {
+    const shop = shops.find(s => normalizeName(s.name) === normalizedFromMap);
+    if (shop) return shop;
+  }
+
+  // 2. Check subdomain variants (e.g. at.ecco.com)
+  for (const [domain, normedName] of Object.entries(PAYBACK_DOMAIN_LOOKUP)) {
+    if (cleanHost === domain || cleanHost.endsWith('.' + domain)) {
+      const shop = shops.find(s => normalizeName(s.name) === normedName);
+      if (shop) return shop;
+    }
+  }
+
+  // 3. Fallback: slug-based matching (catches shops not in domain map)
+  const hostParts = cleanHost.split('.');
+  for (const shop of shops) {
+    const slug = (shop.slug || '').toLowerCase();
+    if (!slug) continue;
+    if (hostParts.some(part => part === slug)) return shop;
+    if (cleanHost.startsWith(slug + '.') || cleanHost === slug) return shop;
+    // Normalized name match (e.g. "ABOUT YOU" → "aboutyou" matches "aboutyou.de")
+    const normedName = normalizeName(shop.name);
+    if (normedName.length > 3 && hostParts.some(p => normalizeName(p) === normedName)) return shop;
+    const normedSlug = normalizeName(slug);
+    if (normedSlug.length > 3 && hostParts.some(p => normalizeName(p) === normedSlug)) return shop;
+  }
+  return null;
+}
+
+// Can the coupon be activated right now? Checked live instead of using
+// c.activatable: the cache may be older than validFrom/validTo.
+function isActivatableNow(c) {
+  if (c.activated) return false;
+  const now = Date.now();
+  if (c.validFrom && new Date(c.validFrom).getTime() > now) return false;
+  if (c.validTo   && new Date(c.validTo).getTime()   < now) return false;
+  return true;
+}

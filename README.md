@@ -12,6 +12,8 @@ A Chrome Extension that shows your link for PAYBACK points as well as eCoupons f
 - Auto-redirects to the PAYBACK affiliate URL when clicking "Über PAYBACK kaufen"
 - Displays your current °Punkte balance in the popup
 - Refresh button to update shops and coupons in the background
+- Optional automatic eCoupon activation (popup: "eCoupons automatisch aktivieren" – off, current shop only, or all)
+- Data refreshes automatically in the background once it is older than 24 hours
 
 
 ## How To Install (Chrome)
@@ -33,7 +35,7 @@ Go back to `chrome://extensions` and click **Reload** on the extension card.
 The folder must remain, once it is deleted, the extension will not work anymore.
 
 ### First Use
-After installing, click **↺ Aktualisieren** in the popup. This opens two background tabs on payback.at to fetch your shop list and eCoupons. You need to be logged in on payback.at for eCoupons to load.
+After installing, the extension loads your shop list and eCoupons automatically; you can also click **↺ Aktualisieren** in the popup. This briefly opens three background tabs on payback.at (shop list, partner overview, eCoupons) that close themselves once the data is read. You need to be logged in on payback.at for eCoupons to load.
 
 
 ## Images
