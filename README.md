@@ -7,10 +7,11 @@ A Chrome Extension that shows your link for PAYBACK points as well as eCoupons f
 ## Features
 - Shows the °P points for the current shop when you visit a PAYBACK partner website
 - Shows your eCoupons (activated and not yet activated) for that shop
+- Shows your eCoupons for the PAYBACK Prämienshop on praemien.payback.at
 - Overlay widget on partner websites with a one-click link to purchase via PAYBACK
 - Warns you about unactivated eCoupons before you shop
 - Auto-redirects to the PAYBACK affiliate URL when clicking "Über PAYBACK kaufen"
-- Displays your current °Punkte balance in the popup
+- Displays your °Punkte balance in the popup, split into redeemable and blocked points
 - Refresh button to update shops and coupons in the background
 - Optional automatic eCoupon activation (popup: "eCoupons automatisch aktivieren" – off, current shop only, or all)
 - Data refreshes automatically in the background once it is older than 24 hours

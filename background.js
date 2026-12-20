@@ -2,7 +2,8 @@
 // PAYBACK Helper – Background Service Worker
 // ============================================================
 
-// Load shared domain map (PAYBACK_DOMAIN_LOOKUP, normalizeName, matchShop, isActivatableNow)
+// Load shared domain map (PAYBACK_DOMAIN_LOOKUP, normalizeName, matchShop,
+// couponsForShop, isActivatableNow)
 importScripts('domain-map.js');
 
 // ---- Constants ----
@@ -194,8 +195,9 @@ chrome.tabs.onRemoved.addListener(async tabId => {
 function isHttpUrl(url) {
   return /^https?:\/\//i.test(url || '');
 }
+// Main site only – the reward shop (praemien.payback.at) is treated like a partner site
 function isPaybackUrl(url) {
-  try { return /(^|\.)payback\.at$/i.test(new URL(url).hostname); } catch { return false; }
+  try { return /^(www\.)?payback\.at$/i.test(new URL(url).hostname); } catch { return false; }
 }
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
@@ -249,8 +251,7 @@ async function findMatch(url) {
   const shop = matchShop(parsedUrl.hostname, shops);
   if (!shop) return null;
 
-  const matchingCoupons = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
-  return { shop, coupons: matchingCoupons };
+  return { shop, coupons: couponsForShop(shop, coupons) };
 }
 
 // ---- Background eCoupon activation ----
@@ -463,9 +464,14 @@ function handleMessage(msg, sender, sendResponse) {
       });
       // Fresh page data instead of merged: the cache may hold outdated coupons of other partners
       autoActivate(fresh, 'all');
-      autoCloseTab(tab);
+      if (!msg.keepTabOpen) autoCloseTab(tab);
       break;
     }
+
+    case 'REFRESH_TAB_DONE':
+      // The coupon page has finished its points request as well
+      autoCloseTab(tab);
+      break;
 
     case 'ACTIVATE_ALL_COUPONS':
       activateInBackground(msg.coupons || []);

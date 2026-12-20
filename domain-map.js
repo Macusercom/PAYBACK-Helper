@@ -8,8 +8,8 @@
 // Key   = domain (without www.) to match against the current hostname
 // Value = normalized Payback shop name, i.e. normalizeName(shop.name)
 //
-// ALSO exported: normalizeName(str), matchShop(hostname, shops) and
-// isActivatableNow(coupon) – shared by background, overlay and popup.
+// ALSO exported: normalizeName(str), matchShop(hostname, shops),
+// couponsForShop(shop, coupons) and isActivatableNow(coupon) – shared by background, overlay and popup.
 //
 // normalizeName transliterates German umlauts (ä→ae, ö→oe, ü→ue, ß→ss)
 // before stripping everything non-alphanumeric. Without this step
@@ -456,9 +456,22 @@ const PAYBACK_DOMAIN_LOOKUP = {
 
 // ---- Shared helpers (background.js, content-notify.js, popup.js) ----
 
+// PAYBACK's own reward shop. Built in because it is missing from alle-shops and
+// only linked as an external tile without a partner ID on /online-punkten.
+const REWARD_SHOP_HOST = 'praemien.payback.at';
+const REWARD_SHOP = {
+  slug: 'praemienshop',
+  name: 'PAYBACK Prämienshop',
+  points: '°Punkte einlösen',
+  paybackUrl: 'https://praemien.payback.at/',
+  isRewardShop: true, // points are redeemed here, so there is no "buy via PAYBACK" link
+};
+
 // Hostname → shop from the stored shop list (or null)
 function matchShop(hostname, shops) {
   const cleanHost = hostname.replace(/^www\./, '');
+
+  if (cleanHost === REWARD_SHOP_HOST) return REWARD_SHOP;
 
   // 1. Direct domain lookup via PAYBACK_DOMAIN_LOOKUP (most accurate)
   const normalizedFromMap = PAYBACK_DOMAIN_LOOKUP[cleanHost];
@@ -489,6 +502,15 @@ function matchShop(hostname, shops) {
     if (normedSlug.length > 3 && hostParts.some(p => normalizeName(p) === normedSlug)) return shop;
   }
   return null;
+}
+
+// Coupons belonging to a shop. The reward shop's partnerShortName is unknown,
+// so its coupons are matched by partner name ("PAYBACK Prämienshop").
+function couponsForShop(shop, coupons) {
+  if (shop.isRewardShop) {
+    return coupons.filter(c => normalizeName(c.partnerName).includes('praemienshop'));
+  }
+  return coupons.filter(c => c.partnerShortName === shop.partnerShortName);
 }
 
 // Can the coupon be activated right now? Checked live instead of using

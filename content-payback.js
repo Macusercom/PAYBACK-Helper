@@ -4,6 +4,7 @@
 //   • /online-punkten/alle-shops  → shop list
 //   • /coupons                    → eCoupons + partner filter via URL hash
 //   • /coupons#pb-activate        → background activation (opened by background.js)
+//   • /punktestand                → points balance (redeemable / blocked)
 // ============================================================
 
 (function () {
@@ -15,8 +16,9 @@
 
   console.log('[PAYBACK] content-payback.js läuft | Pfad:', path, '| Hash:', _hash || '(leer)');
 
-  // Extract points balance from nav bar (present on all payback.at pages when logged in)
-  extractPointsBalance();
+  // Update the points balance (total is in the nav bar of every payback.at page
+  // when logged in). Skipped in activation tabs, they are closed right away.
+  const _pointsUpdated = _hash === '#pb-activate' ? Promise.resolve() : updatePoints();
 
   if (path === '/online-punkten/alle-shops') {
     extractShops();
@@ -39,30 +41,79 @@
   }
 
   // ----------------------------------------------------------
-  // Extract the points balance from the navigation bar
-  // Element: <span class="pb-navigation__member-text">9 191 °P</span>
+  // Points balance
+  // The total is in the nav bar of every page:
+  //   <span class="pb-navigation__member-text">9 191 °P</span>
+  // The split into redeemable and blocked points exists only on /punktestand.
+  // It is re-read on every /coupons visit (blocked points get released without
+  // the total changing), elsewhere only if the total changed.
   // ----------------------------------------------------------
-  function extractPointsBalance() {
-    const el = document.querySelector('.pb-navigation__member-text');
-    if (!el) return;
-    const text = el.textContent.trim(); // e.g. "9 191 °P"
+  async function updatePoints() {
+    try {
+      const current = readPoints(document);
+      // No °P visible (weak session / PIN required) → keep the cached values
+      if (!current) return;
+      if (current.redeemable !== null) { await storePoints(current); return; }
 
-    // No °P visible (empty text on a weak session / PIN required) →
-    // do NOT overwrite the cached value.
-    if (!text || !text.includes('°P')) return;
+      const cached = await chrome.storage.local.get(['pointsBalance', 'pointsRedeemable']);
+      const outdated = cached.pointsBalance !== current.total || typeof cached.pointsRedeemable !== 'number';
+      if (path !== '/coupons' && !outdated) return;
 
+      const detailed = await fetchPointsPage();
+      if (detailed) await storePoints(detailed);
+      // The cached split doesn't belong to the new total → store the total only
+      else if (outdated) await storePoints(current);
+    } catch (e) {
+      console.log('[PAYBACK] Punktestand nicht aktualisiert:', e?.message || e);
+    }
+  }
+
+  async function fetchPointsPage() {
+    try {
+      const resp = await fetch('https://www.payback.at/punktestand', {
+        credentials: 'include',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) return null;
+      const points = readPoints(new DOMParser().parseFromString(await resp.text(), 'text/html'));
+      return points && points.redeemable !== null ? points : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Returns { total, redeemable, blocked } or null if no plausible total (> 0) is
+  // shown. redeemable/blocked are null on pages without the split.
+  function readPoints(doc) {
+    const total = parsePoints(doc.querySelector('.pb-navigation__member-text'));
+    if (!total) return null;
+    const tile = icon => parsePoints(
+      doc.querySelector(`.pb-svg_points-${icon}`)
+        ?.parentElement?.querySelector('.pb-points-explanation__points-tile-points')
+    );
+    const redeemable = tile('redeemable');
+    const blocked    = tile('blocked');
+    const hasSplit   = redeemable !== null && blocked !== null;
+    return { total, redeemable: hasSplit ? redeemable : null, blocked: hasSplit ? blocked : null };
+  }
+
+  function parsePoints(el) {
+    const text = el?.textContent || '';
+    if (!text.includes('°P')) return null;
     // Keep digits only: strips °P and thousands separators (spaces,
     // non-breaking spaces, dots)
     const points = parseInt(text.replace(/\D/g, ''), 10);
+    return isNaN(points) ? null : points;
+  }
 
-    // Only store a plausible value (> 0)
-    if (!isNaN(points) && points > 0) {
-      chrome.storage.local.set({
-        pointsBalance: points,
-        pointsLastFetch: Date.now(),
-      });
-      console.log('[PAYBACK] Punktestand:', points, '°P');
-    }
+  async function storePoints({ total, redeemable, blocked }) {
+    await chrome.storage.local.set({
+      pointsBalance: total,
+      pointsRedeemable: redeemable,
+      pointsBlocked: blocked,
+      pointsLastFetch: Date.now(),
+    });
+    console.log('[PAYBACK] Punktestand:', total, '°P | einlösbar:', redeemable, '| gesperrt:', blocked);
   }
 
   // ----------------------------------------------------------
@@ -219,7 +270,10 @@
       } catch {}
     });
 
-    chrome.runtime.sendMessage({ type: 'COUPONS_DATA', data: coupons, loggedIn: true });
+    // keepTabOpen: the points request may still be running, and closing the
+    // refresh tab would abort it. REFRESH_TAB_DONE closes the tab afterwards.
+    chrome.runtime.sendMessage({ type: 'COUPONS_DATA', data: coupons, loggedIn: true, keepTabOpen: true });
+    _pointsUpdated.finally(() => chrome.runtime.sendMessage({ type: 'REFRESH_TAB_DONE' }));
     showBanner(`${coupons.length} eCoupons aktualisiert ✓`);
 
     // Intercept coupon activation XHR calls.

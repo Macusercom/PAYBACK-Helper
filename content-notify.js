@@ -1,8 +1,9 @@
 // ============================================================
 // PAYBACK Helper – shop overlay on partner websites
-// Runs on all pages except payback.at
+// Runs on all pages except www.payback.at (the reward shop on
+// praemien.payback.at is included)
 // domain-map.js is loaded first (PAYBACK_DOMAIN_LOOKUP, normalizeName,
-// matchShop, isActivatableNow)
+// matchShop, couponsForShop, isActivatableNow)
 // ============================================================
 
 (function () {
@@ -48,7 +49,7 @@
       if (!shop) return;
 
       _currentShop       = shop;
-      _latestCoupons     = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
+      _latestCoupons     = couponsForShop(shop, coupons);
       _couponsLoggedIn   = couponsLoggedIn;
       _couponsLastFetch  = couponsLastFetch;
       _activationRunning = !!activationRunning;
@@ -103,8 +104,7 @@
       if (updated) _currentShop = updated;
     }
     if (changes.coupons) {
-      _latestCoupons = (changes.coupons.newValue || [])
-        .filter(c => c.partnerShortName === _currentShop.partnerShortName);
+      _latestCoupons = couponsForShop(_currentShop, changes.coupons.newValue || []);
     }
 
     if (changes.coupons || changes.couponsLoggedIn || changes.couponsLastFetch
@@ -330,13 +330,13 @@
 
       <div style="padding:10px 14px ${hasCoupons ? '12px' : '18px'};display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div style="flex:1 1 auto;min-width:0;">
-          <div style="color:#555;font-size:12px;">Punkte sammeln</div>
+          ${shop.isRewardShop ? '' : '<div style="color:#555;font-size:12px;">Punkte sammeln</div>'}
           <div style="font-weight:bold;color:${COLOR_BLUE};font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(shop.points)}</div>
         </div>
-        <a href="${escAttr(shop.paybackUrl + '#pb-autoclick')}" target="_blank"
+        ${shop.isRewardShop ? '' : `<a href="${escAttr(shop.paybackUrl + '#pb-autoclick')}" target="_blank"
            style="flex:0 0 auto;background:${COLOR_BLUE};color:white;padding:7px 14px;border-radius:6px;text-decoration:none;font-size:13px;font-weight:bold;white-space:nowrap;">
           Über PAYBACK kaufen →
-        </a>
+        </a>`}
       </div>
 
       ${couponBadge}

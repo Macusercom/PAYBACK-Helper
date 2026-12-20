@@ -1,28 +1,20 @@
 // ============================================================
 // PAYBACK Helper – popup logic
 // domain-map.js is loaded first: provides PAYBACK_DOMAIN_LOOKUP, normalizeName,
-// matchShop and isActivatableNow
+// matchShop, couponsForShop and isActivatableNow
 // ============================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
   const {
     shops = [], coupons = [],
     shopsLastFetch, couponsLastFetch, couponsLoggedIn,
-    pointsBalance, activationRunning,
+    activationRunning,
   } = await chrome.storage.local.get([
     'shops', 'coupons', 'shopsLastFetch', 'couponsLastFetch', 'couponsLoggedIn',
-    'pointsBalance', 'activationRunning',
+    'activationRunning',
   ]);
 
-  // Show points balance in header if available
-  if (typeof pointsBalance === 'number') {
-    const pointsEl = document.getElementById('points-display');
-    if (pointsEl) {
-      const euros = (pointsBalance / 100).toFixed(2).replace('.', ',');
-      pointsEl.textContent = `${pointsBalance.toLocaleString('de-AT')} °P ≈ ${euros} €`;
-      pointsEl.style.display = 'block';
-    }
-  }
+  renderPoints();
 
   if (!shopsLastFetch || shops.length === 0) {
     show('view-no-data');
@@ -49,9 +41,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   show('view-match');
   document.getElementById('shop-name').textContent   = shop.name;
   document.getElementById('shop-points').textContent = shop.points;
-  document.getElementById('shop-link').href          = shop.paybackUrl + '#pb-autoclick';
+  const shopLink = document.getElementById('shop-link');
+  if (shop.isRewardShop) shopLink.style.display = 'none'; // already on PAYBACK
+  else shopLink.href = shop.paybackUrl + '#pb-autoclick';
 
-  const matchingCoupons = coupons.filter(c => c.partnerShortName === shop.partnerShortName);
+  const matchingCoupons = couponsForShop(shop, coupons);
   renderCoupons(matchingCoupons, couponsLoggedIn, !!activationRunning);
   document.getElementById('footer-match').innerHTML =
     buildFooter(shopsLastFetch, couponsLastFetch, couponsLoggedIn);
@@ -59,6 +53,30 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupOverlayToggle();
   setupAutoActivateSelect();
 });
+
+// ---- Points balance in the header ----
+
+// Only redeemable points are worth money right now, so the euro value refers to
+// them. Without the split (not fetched yet) only the total is shown.
+async function renderPoints() {
+  const { pointsBalance, pointsRedeemable, pointsBlocked } =
+    await chrome.storage.local.get(['pointsBalance', 'pointsRedeemable', 'pointsBlocked']);
+  if (typeof pointsBalance !== 'number') return;
+
+  const fmt = n => `${n.toLocaleString('de-AT')} °P`;
+  const hasSplit = typeof pointsRedeemable === 'number' && typeof pointsBlocked === 'number';
+  const main   = document.getElementById('points-main');
+  const detail = document.getElementById('points-detail');
+  if (hasSplit) {
+    const euros = (pointsRedeemable / 100).toFixed(2).replace('.', ',');
+    main.textContent   = `${fmt(pointsRedeemable)} einlösbar ≈ ${euros} €`;
+    detail.textContent = `${fmt(pointsBlocked)} gesperrt · ${fmt(pointsBalance)} gesamt`;
+  } else {
+    main.textContent   = `${fmt(pointsBalance)} gesamt`;
+    detail.textContent = '';
+  }
+  document.getElementById('points-display').style.display = 'block';
+}
 
 // ---- Render coupons ----
 
@@ -247,6 +265,7 @@ function setupAutoActivateSelect() {
 let _reloadTimer = null;
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
+  if (changes.pointsBalance || changes.pointsRedeemable || changes.pointsBlocked) renderPoints();
   if (changes.shopsLastFetch || changes.couponsLastFetch || changes.couponsLoggedIn
       || changes.coupons || changes.activationRunning) {
     clearTimeout(_reloadTimer);
